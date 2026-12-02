@@ -1,437 +1,428 @@
+import json
 import os
-import uuid
 import sqlite3
-from datetime import datetime, date
+from datetime import date, datetime
 from functools import wraps
-from flask import Flask, render_template, request, jsonify, session, send_from_directory
-from werkzeug.security import generate_password_hash, check_password_hash
-from werkzeug.utils import secure_filename
+from urllib.parse import urlparse
+from werkzeug.security import check_password_hash, generate_password_hash
+from flask import Flask, jsonify, make_response, render_template, request, send_from_directory
 
 try:
-    import psycopg
-    from psycopg.rows import dict_row
-    HAS_PSYCOPG3 = True
+    import psycopg2
+    from psycopg2.extras import RealDictCursor
 except ImportError:
-    psycopg = None
-    dict_row = None
-    HAS_PSYCOPG3 = False
+    psycopg2 = None
+    RealDictCursor = None
 
-psycopg2 = None
-RealDictCursor = None
-if not HAS_PSYCOPG3:
-    try:
-        import psycopg2
-        from psycopg2.extras import RealDictCursor
-    except ImportError:
-        pass
-
-app = Flask(__name__)
-app.jinja_options['variable_start_string'] = '[['
-app.jinja_options['variable_end_string'] = ']]'
-
-app.secret_key = os.environ.get('SECRET_KEY', 'barbosa-licitacoes-dev-secret-change-in-prod')
-app.config['SESSION_COOKIE_HTTPONLY'] = True
-app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
-app.config['MAX_CONTENT_LENGTH'] = 32 * 1024 * 1024  # 32 MB por envio
-
-if os.environ.get('RENDER') or os.environ.get('FORCE_HTTPS') == '1':
-    app.config['SESSION_COOKIE_SECURE'] = True
-
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-UPLOAD_FOLDER = os.path.join(BASE_DIR, 'uploads_culturais')
+BASE_DIR = os.path.abspath(os.path.dirname(__file__))
+UPLOAD_FOLDER = os.environ.get('UPLOAD_FOLDER', os.path.join(BASE_DIR, 'uploads'))
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 
-DATABASE_URL = os.environ.get('DATABASE_URL', '').strip()
-DB_PATH = os.path.join(BASE_DIR, 'barbosa_licitacoes.db')
+app = Flask(__name__)
+app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'barbosa-licitacoes-chave-secreta-2026')
+app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
+app.config['MAX_CONTENT_LENGTH'] = 25 * 1024 * 1024  # 25 MB
 
-INITIAL_ADMIN_EMAIL = os.environ.get('ADMIN_INITIAL_EMAIL', 'erickdahmerrh@gmail.com').strip().lower()
-INITIAL_ADMIN_PASSWORD = os.environ.get('ADMIN_INITIAL_PASSWORD', 'Barbosa@2026')
-INITIAL_ADMIN_NAME = os.environ.get('ADMIN_INITIAL_NAME', 'Erick Dahmer')
+AUTH_COOKIE_NAME = 'barbosa_auth_token'
+DATABASE_URL = os.environ.get('DATABASE_URL', '').strip()
 
 
 def is_postgres():
-    return bool(DATABASE_URL)
+    return bool(DATABASE_URL and psycopg2 is not None)
 
 
-class DBConnection:
-    def __init__(self, raw_conn, use_pg, use_pg3=False):
-        self.raw = raw_conn
-        self.use_pg = use_pg
-        self.use_pg3 = use_pg3
+def _adaptar_sql(query):
+    if not is_postgres():
+        return query
+    sql = query.replace('?', '%s')
+    sql = sql.replace('INTEGER PRIMARY KEY AUTOINCREMENT', 'SERIAL PRIMARY KEY')
+    return sql
 
-    def _sql(self, query):
-        return query.replace('?', '%s') if self.use_pg else query
+
+class CursorWrapper:
+    def __init__(self, cursor, pg=False):
+        self._cursor = cursor
+        self._pg = pg
+
+    @property
+    def lastrowid(self):
+        if self._pg:
+            try:
+                res = self._cursor.fetchone()
+                if isinstance(res, dict):
+                    return res.get('id')
+                if isinstance(res, (list, tuple)) and res:
+                    return res[0]
+            except Exception:
+                return None
+        return getattr(self._cursor, 'lastrowid', None)
+
+    def fetchone(self):
+        return self._cursor.fetchone()
+
+    def fetchall(self):
+        return self._cursor.fetchall()
+
+
+class DBConnectionWrapper:
+    def __init__(self, raw_conn, pg=False):
+        self._conn = raw_conn
+        self._pg = pg
 
     def execute(self, query, params=()):
-        cur = self.raw.cursor()
-        cur.execute(self._sql(query), params)
-        return cur
+        sql = _adaptar_sql(query)
+        sql_upper = sql.strip().upper()
+        if self._pg and sql_upper.startswith('INSERT INTO') and 'RETURNING' not in sql_upper:
+            sql = f"{sql.rstrip().rstrip(';')} RETURNING id"
+        cur = self._conn.cursor(cursor_factory=RealDictCursor) if self._pg else self._conn.cursor()
+        cur.execute(sql, params)
+        return CursorWrapper(cur, pg=self._pg)
 
     def commit(self):
-        self.raw.commit()
+        self._conn.commit()
 
     def rollback(self):
-        self.raw.rollback()
+        self._conn.rollback()
 
     def close(self):
-        self.raw.close()
+        self._conn.close()
 
 
 def get_db_connection():
     if is_postgres():
-        url = DATABASE_URL.replace('postgres://', 'postgresql://', 1)
-        if HAS_PSYCOPG3:
-            conn = psycopg.connect(url, row_factory=dict_row)
-            return DBConnection(conn, use_pg=True, use_pg3=True)
-        conn = psycopg2.connect(url, cursor_factory=RealDictCursor)
-        return DBConnection(conn, use_pg=True, use_pg3=False)
-
-    conn = sqlite3.connect(DB_PATH)
+        pg_conn = psycopg2.connect(DATABASE_URL, sslmode=os.environ.get('PGSSLMODE', 'prefer'))
+        return DBConnectionWrapper(pg_conn, pg=True)
+    db_path = os.path.join(BASE_DIR, 'barbosa_licitacoes.db')
+    conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
-    return DBConnection(conn, use_pg=False, use_pg3=False)
+    return DBConnectionWrapper(conn, pg=False)
 
 
-def _garantir_colunas_existentes(conn):
+def _extrair_id_inserido(cursor_wrapper, conn, tabela):
+    if cursor_wrapper.lastrowid is not None:
+        return cursor_wrapper.lastrowid
+    try:
+        row = conn.execute(f'SELECT id FROM {tabela} ORDER BY id DESC LIMIT 1').fetchone()
+        if row:
+            return row['id'] if isinstance(row, dict) else row[0]
+    except Exception:
+        pass
+    return None
+
+
+def _to_float(val, default=0.0):
+    if val is None or val == '':
+        return default
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).strip().replace('R\$', '').replace(' ', '')
+    if ',' in s and '.' in s:
+        s = s.replace('.', '').replace(',', '.')
+    elif ',' in s:
+        s = s.replace(',', '.')
+    try:
+        return float(s)
+    except (ValueError, TypeError):
+        return default
+
+
+def _nome_seguro(filename):
+    if not filename:
+        return ''
+    base = os.path.basename(filename)
+    permitidos = set('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-')
+    limpo = ''.join(ch if ch in permitidos else '_' for ch in base)
+    return limpo[:120] or 'arquivo'
+
+
+def _salvar_arquivo_local(file_storage, subpasta='geral'):
+    if not file_storage or not getattr(file_storage, 'filename', ''):
+        return '', ''
+    nome_limpo = _nome_seguro(file_storage.filename)
+    stamp = datetime.now().strftime('%Y%m%d%H%M%S%f')
+    nome_armazenado = f"{stamp}_{nome_limpo}"
+    pasta_destino = os.path.join(app.config['UPLOAD_FOLDER'], subpasta)
+    os.makedirs(pasta_destino, exist_ok=True)
+    caminho_completo = os.path.join(pasta_destino, nome_armazenado)
+    file_storage.save(caminho_completo)
+    caminho_relativo = f"{subpasta}/{nome_armazenado}".replace('\\', '/')
+    return nome_limpo, caminho_relativo
+
+
+def _url_upload(caminho_relativo):
+    if not caminho_relativo:
+        return ''
+    return f"/uploads/{caminho_relativo.lstrip('/')}"
+
+
+def _garantir_coluna_tabela(conn, tabela, coluna, definicao_sql):
+    if is_postgres():
+        conn.execute(f'ALTER TABLE {tabela} ADD COLUMN IF NOT EXISTS {coluna} {definicao_sql}')
+    else:
+        cols = conn.execute(f'PRAGMA table_info({tabela})').fetchall()
+        nomes = [r['name'] if isinstance(r, dict) else r[1] for r in cols]
+        if coluna not in nomes:
+            conn.execute(f'ALTER TABLE {tabela} ADD COLUMN {coluna} {definicao_sql}')
+
+
+def _sincronizar_schema_legado(conn):
     colunas_licitacoes = [
-        ("link_edital", "TEXT DEFAULT ''"),
-        ("data_esclarecimento", "TEXT DEFAULT ''"),
-        ("valor_referencia", "DOUBLE PRECISION DEFAULT 0" if is_postgres() else "REAL DEFAULT 0"),
+        ('link_edital', "TEXT DEFAULT ''"),
+        ('data_esclarecimento', "TEXT DEFAULT ''"),
+        ('valor_referencia', 'REAL DEFAULT 0'),
+        ('valor_estimado', 'REAL DEFAULT 0'),
+        ('valor_arrematado', 'REAL DEFAULT 0'),
+        ('observacoes', "TEXT DEFAULT ''"),
     ]
-    for col, tipo in colunas_licitacoes:
-        try:
-            conn.execute(f"ALTER TABLE licitacoes ADD COLUMN {col} {tipo}")
-            conn.commit()
-        except Exception:
-            conn.rollback()
+    for col, typedef in colunas_licitacoes:
+        _garantir_coluna_tabela(conn, 'licitacoes', col, typedef)
 
-    colunas_usuarios = [
-        ("acesso_licitacoes", "BOOLEAN NOT NULL DEFAULT TRUE" if is_postgres() else "INTEGER NOT NULL DEFAULT 1"),
-        ("acesso_cultural", "BOOLEAN NOT NULL DEFAULT TRUE" if is_postgres() else "INTEGER NOT NULL DEFAULT 1"),
+    colunas_clientes = [
+        ('cnae_principal', "TEXT DEFAULT ''"),
+        ('contato', "TEXT DEFAULT ''"),
+        ('validade_cnd_federal', "TEXT DEFAULT ''"),
+        ('validade_cnd_estadual', "TEXT DEFAULT ''"),
+        ('validade_cnd_fgts', "TEXT DEFAULT ''"),
+        ('validade_cnd_trabalhista', "TEXT DEFAULT ''"),
     ]
-    for col, tipo in colunas_usuarios:
-        try:
-            conn.execute(f"ALTER TABLE usuarios ADD COLUMN {col} {tipo}")
-            conn.commit()
-        except Exception:
-            conn.rollback()
+    for col, typedef in colunas_clientes:
+        _garantir_coluna_tabela(conn, 'clientes', col, typedef)
 
+    colunas_culturais = [
+        ('proponente', "TEXT DEFAULT ''"),
+        ('municipio_rs', "TEXT DEFAULT ''"),
+        ('link_edital', "TEXT DEFAULT ''"),
+        ('data_fim_inscricao', "TEXT DEFAULT ''"),
+        ('data_recurso', "TEXT DEFAULT ''"),
+        ('prazo_conclusao_projeto', "TEXT DEFAULT ''"),
+        ('valor_solicitado', 'REAL DEFAULT 0'),
+        ('valor_aprovado', 'REAL DEFAULT 0'),
+        ('status', "TEXT DEFAULT 'Em Elaboração'"),
+        ('dt_abertura_inscricoes', "TEXT DEFAULT ''"),
+        ('dt_impugnacao', "TEXT DEFAULT ''"),
+        ('dt_envio_proposta', "TEXT DEFAULT ''"),
+        ('dt_selecao', "TEXT DEFAULT ''"),
+        ('dt_recurso', "TEXT DEFAULT ''"),
+        ('dt_classificacao', "TEXT DEFAULT ''"),
+        ('dt_habilitacao', "TEXT DEFAULT ''"),
+        ('dt_execucao', "TEXT DEFAULT ''"),
+        ('dt_prestacao_contas', "TEXT DEFAULT ''"),
+        ('cronograma_json', "TEXT DEFAULT '{}'"),
+        ('observacoes', "TEXT DEFAULT ''"),
+    ]
+    for col, typedef in colunas_culturais:
+        _garantir_coluna_tabela(conn, 'projetos_culturais', col, typedef)
 
-def _garantir_usuario_inicial(conn):
-    if not INITIAL_ADMIN_EMAIL:
-        return
-    row = conn.execute(
-        'SELECT id FROM usuarios WHERE LOWER(email) = LOWER(?)',
-        (INITIAL_ADMIN_EMAIL,)
-    ).fetchone()
-    if not row:
-        senha_hash = generate_password_hash(INITIAL_ADMIN_PASSWORD)
-        if is_postgres():
-            conn.execute('''
-                INSERT INTO usuarios (nome, email, senha_hash, perfil, precisa_trocar_senha, ativo, acesso_licitacoes, acesso_cultural)
-                VALUES (?, ?, ?, 'admin', TRUE, TRUE, TRUE, TRUE)
-                ON CONFLICT (email) DO NOTHING
-            ''', (INITIAL_ADMIN_NAME, INITIAL_ADMIN_EMAIL, senha_hash))
-        else:
-            conn.execute('''
-                INSERT OR IGNORE INTO usuarios (nome, email, senha_hash, perfil, precisa_trocar_senha, ativo, acesso_licitacoes, acesso_cultural)
-                VALUES (?, ?, ?, 'admin', 1, 1, 1, 1)
-            ''', (INITIAL_ADMIN_NAME, INITIAL_ADMIN_EMAIL, senha_hash))
-        conn.commit()
+    _garantir_coluna_tabela(conn, 'cultural_certidoes', 'arquivo_nome', "TEXT DEFAULT ''")
+    _garantir_coluna_tabela(conn, 'cultural_certidoes', 'arquivo_path', "TEXT DEFAULT ''")
+    _garantir_coluna_tabela(conn, 'cultural_certidoes', 'observacoes', "TEXT DEFAULT ''")
+
+    _garantir_coluna_tabela(conn, 'cultural_custos', 'categoria', "TEXT DEFAULT 'Produção'")
+    _garantir_coluna_tabela(conn, 'cultural_custos', 'unidade', "TEXT DEFAULT 'Unidade'")
+    _garantir_coluna_tabela(conn, 'cultural_custos', 'valor_executado', 'REAL DEFAULT 0')
+    _garantir_coluna_tabela(conn, 'cultural_custos', 'observacoes', "TEXT DEFAULT ''")
+
+    _garantir_coluna_tabela(conn, 'cultural_documentos', 'etapa', "TEXT DEFAULT 'prestacao_contas'")
+    _garantir_coluna_tabela(conn, 'cultural_documentos', 'arquivo_nome', "TEXT DEFAULT ''")
+    _garantir_coluna_tabela(conn, 'cultural_documentos', 'arquivo_path', "TEXT DEFAULT ''")
+    _garantir_coluna_tabela(conn, 'cultural_documentos', 'link_url', "TEXT DEFAULT ''")
+    _garantir_coluna_tabela(conn, 'cultural_documentos', 'valor_comprovante', 'REAL DEFAULT 0')
+    _garantir_coluna_tabela(conn, 'cultural_documentos', 'data_documento', "TEXT DEFAULT ''")
+    _garantir_coluna_tabela(conn, 'cultural_documentos', 'criado_em', "TEXT DEFAULT ''")
 
 
 def init_db():
     conn = get_db_connection()
     try:
-        if is_postgres():
-            conn.execute('''
-                CREATE TABLE IF NOT EXISTS clientes (
-                    id BIGSERIAL PRIMARY KEY,
-                    razao_social TEXT NOT NULL,
-                    cnpj TEXT NOT NULL,
-                    cnae_principal TEXT,
-                    contato TEXT,
-                    validade_cnd_federal TEXT,
-                    validade_cnd_estadual TEXT,
-                    validade_cnd_fgts TEXT,
-                    validade_cnd_trabalhista TEXT
-                )
-            ''')
-            conn.execute('''
-                CREATE TABLE IF NOT EXISTS licitacoes (
-                    id BIGSERIAL PRIMARY KEY,
-                    cliente_id BIGINT REFERENCES clientes (id) ON DELETE SET NULL,
-                    orgao TEXT NOT NULL,
-                    numero_edital TEXT NOT NULL,
-                    objeto TEXT NOT NULL,
-                    portal TEXT,
-                    link_edital TEXT DEFAULT '',
-                    data_esclarecimento TEXT DEFAULT '',
-                    data_disputa TEXT,
-                    valor_referencia DOUBLE PRECISION DEFAULT 0,
-                    valor_estimado DOUBLE PRECISION DEFAULT 0,
-                    valor_arrematado DOUBLE PRECISION DEFAULT 0,
-                    status TEXT DEFAULT 'Analisando Edital',
-                    observacoes TEXT
-                )
-            ''')
-            conn.execute('''
-                CREATE TABLE IF NOT EXISTS usuarios (
-                    id BIGSERIAL PRIMARY KEY,
-                    nome TEXT NOT NULL,
-                    email TEXT NOT NULL UNIQUE,
-                    senha_hash TEXT NOT NULL,
-                    perfil TEXT NOT NULL DEFAULT 'viewer',
-                    precisa_trocar_senha BOOLEAN NOT NULL DEFAULT TRUE,
-                    ativo BOOLEAN NOT NULL DEFAULT TRUE,
-                    acesso_licitacoes BOOLEAN NOT NULL DEFAULT TRUE,
-                    acesso_cultural BOOLEAN NOT NULL DEFAULT TRUE
-                )
-            ''')
-            conn.execute('''
-                CREATE TABLE IF NOT EXISTS projetos_culturais (
-                    id BIGSERIAL PRIMARY KEY,
-                    edital TEXT NOT NULL,
-                    titulo_projeto TEXT NOT NULL,
-                    proponente TEXT DEFAULT '',
-                    municipio_rs TEXT NOT NULL,
-                    data_fim_inscricao TEXT DEFAULT '',
-                    data_recurso TEXT DEFAULT '',
-                    prazo_conclusao_projeto TEXT DEFAULT '',
-                    valor_solicitado DOUBLE PRECISION DEFAULT 0,
-                    valor_aprovado DOUBLE PRECISION DEFAULT 0,
-                    status TEXT DEFAULT 'Elaboração',
-                    dt_abertura_inscricoes TEXT DEFAULT '',
-                    dt_impugnacao TEXT DEFAULT '',
-                    dt_envio_proposta TEXT DEFAULT '',
-                    dt_selecao TEXT DEFAULT '',
-                    dt_recurso TEXT DEFAULT '',
-                    dt_classificacao TEXT DEFAULT '',
-                    dt_habilitacao TEXT DEFAULT '',
-                    dt_execucao TEXT DEFAULT '',
-                    dt_prestacao_contas TEXT DEFAULT '',
-                    observacoes TEXT DEFAULT ''
-                )
-            ''')
-            conn.execute('''
-                CREATE TABLE IF NOT EXISTS cultural_certidoes (
-                    id BIGSERIAL PRIMARY KEY,
-                    projeto_id BIGINT REFERENCES projetos_culturais (id) ON DELETE CASCADE,
-                    nome_documento TEXT NOT NULL,
-                    orgao_emissor TEXT DEFAULT '',
-                    data_emissao TEXT DEFAULT '',
-                    data_vencimento TEXT NOT NULL,
-                    arquivo_nome TEXT DEFAULT '',
-                    arquivo_path TEXT DEFAULT '',
-                    observacoes TEXT DEFAULT ''
-                )
-            ''')
-            conn.execute('''
-                CREATE TABLE IF NOT EXISTS cultural_custos (
-                    id BIGSERIAL PRIMARY KEY,
-                    projeto_id BIGINT REFERENCES projetos_culturais (id) ON DELETE CASCADE,
-                    rubrica TEXT NOT NULL,
-                    categoria TEXT DEFAULT 'Produção',
-                    unidade TEXT DEFAULT 'Unidade',
-                    quantidade DOUBLE PRECISION DEFAULT 1,
-                    valor_unitario DOUBLE PRECISION DEFAULT 0,
-                    valor_total DOUBLE PRECISION DEFAULT 0,
-                    valor_executado DOUBLE PRECISION DEFAULT 0,
-                    observacoes TEXT DEFAULT ''
-                )
-            ''')
-            conn.execute('''
-                CREATE TABLE IF NOT EXISTS cultural_documentos (
-                    id BIGSERIAL PRIMARY KEY,
-                    projeto_id BIGINT REFERENCES projetos_culturais (id) ON DELETE CASCADE,
-                    etapa TEXT NOT NULL DEFAULT 'habilitacao',
-                    tipo_documento TEXT NOT NULL,
-                    titulo TEXT NOT NULL,
-                    arquivo_nome TEXT DEFAULT '',
-                    arquivo_path TEXT DEFAULT '',
-                    link_url TEXT DEFAULT '',
-                    valor_comprovante DOUBLE PRECISION DEFAULT 0,
-                    data_documento TEXT DEFAULT '',
-                    criado_em TEXT DEFAULT ''
-                )
-            ''')
+        bool_true = 'TRUE' if is_postgres() else '1'
+        bool_false = 'FALSE' if is_postgres() else '0'
+
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS usuarios (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                nome TEXT NOT NULL,
+                email TEXT UNIQUE NOT NULL,
+                senha_hash TEXT NOT NULL,
+                perfil TEXT NOT NULL DEFAULT 'viewer',
+                precisa_trocar_senha BOOLEAN NOT NULL DEFAULT TRUE,
+                ativo BOOLEAN NOT NULL DEFAULT TRUE,
+                acesso_licitacoes BOOLEAN NOT NULL DEFAULT TRUE,
+                acesso_cultural BOOLEAN NOT NULL DEFAULT TRUE
+            )
+        ''')
+
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS clientes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                razao_social TEXT NOT NULL,
+                cnpj TEXT NOT NULL,
+                cnae_principal TEXT DEFAULT '',
+                contato TEXT DEFAULT '',
+                validade_cnd_federal TEXT DEFAULT '',
+                validade_cnd_estadual TEXT DEFAULT '',
+                validade_cnd_fgts TEXT DEFAULT '',
+                validade_cnd_trabalhista TEXT DEFAULT ''
+            )
+        ''')
+
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS licitacoes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                cliente_id INTEGER,
+                orgao TEXT NOT NULL,
+                numero_edital TEXT NOT NULL,
+                objeto TEXT NOT NULL,
+                portal TEXT DEFAULT '',
+                link_edital TEXT DEFAULT '',
+                data_esclarecimento TEXT DEFAULT '',
+                data_disputa TEXT DEFAULT '',
+                valor_referencia REAL DEFAULT 0,
+                valor_estimado REAL DEFAULT 0,
+                valor_arrematado REAL DEFAULT 0,
+                status TEXT DEFAULT 'Analisando Edital',
+                observacoes TEXT DEFAULT ''
+            )
+        ''')
+
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS projetos_culturais (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                edital TEXT NOT NULL,
+                titulo_projeto TEXT NOT NULL,
+                proponente TEXT DEFAULT '',
+                municipio_rs TEXT DEFAULT '',
+                link_edital TEXT DEFAULT '',
+                data_fim_inscricao TEXT DEFAULT '',
+                data_recurso TEXT DEFAULT '',
+                prazo_conclusao_projeto TEXT DEFAULT '',
+                valor_solicitado REAL DEFAULT 0,
+                valor_aprovado REAL DEFAULT 0,
+                status TEXT DEFAULT 'Em Elaboração',
+                dt_abertura_inscricoes TEXT DEFAULT '',
+                dt_impugnacao TEXT DEFAULT '',
+                dt_envio_proposta TEXT DEFAULT '',
+                dt_selecao TEXT DEFAULT '',
+                dt_recurso TEXT DEFAULT '',
+                dt_classificacao TEXT DEFAULT '',
+                dt_habilitacao TEXT DEFAULT '',
+                dt_execucao TEXT DEFAULT '',
+                dt_prestacao_contas TEXT DEFAULT '',
+                cronograma_json TEXT DEFAULT '{}',
+                observacoes TEXT DEFAULT ''
+            )
+        ''')
+
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS cultural_certidoes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                projeto_id INTEGER NOT NULL,
+                nome_documento TEXT NOT NULL,
+                orgao_emissor TEXT DEFAULT '',
+                data_emissao TEXT DEFAULT '',
+                data_vencimento TEXT DEFAULT '',
+                arquivo_nome TEXT DEFAULT '',
+                arquivo_path TEXT DEFAULT '',
+                observacoes TEXT DEFAULT ''
+            )
+        ''')
+
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS cultural_custos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                projeto_id INTEGER NOT NULL,
+                rubrica TEXT NOT NULL,
+                categoria TEXT DEFAULT 'Produção',
+                unidade TEXT DEFAULT 'Unidade',
+                quantidade REAL DEFAULT 1,
+                valor_unitario REAL DEFAULT 0,
+                valor_total REAL DEFAULT 0,
+                valor_executado REAL DEFAULT 0,
+                observacoes TEXT DEFAULT ''
+            )
+        ''')
+
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS cultural_documentos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                projeto_id INTEGER NOT NULL,
+                etapa TEXT DEFAULT 'prestacao_contas',
+                tipo_documento TEXT DEFAULT 'Nota Fiscal',
+                titulo TEXT NOT NULL,
+                arquivo_nome TEXT DEFAULT '',
+                arquivo_path TEXT DEFAULT '',
+                link_url TEXT DEFAULT '',
+                valor_comprovante REAL DEFAULT 0,
+                data_documento TEXT DEFAULT '',
+                criado_em TEXT DEFAULT ''
+            )
+        ''')
+
+        _sincronizar_schema_legado(conn)
+
+        admin_email = (os.environ.get('ADMIN_EMAIL') or 'admin@barbosalicitacoes.com.br').strip().lower()
+        admin_senha = os.environ.get('ADMIN_PASSWORD') or 'Barbosa@2026'
+        admin_nome = os.environ.get('ADMIN_NAME') or 'Administrador Barbosa'
+
+        existente = conn.execute('SELECT id FROM usuarios WHERE LOWER(email) = ?', (admin_email,)).fetchone()
+        if not existente:
+            senha_hash = generate_password_hash(admin_senha)
+            conn.execute(f'''
+                INSERT INTO usuarios (nome, email, senha_hash, perfil, precisa_trocar_senha, ativo, acesso_licitacoes, acesso_cultural)
+                VALUES (?, ?, ?, 'admin', {bool_true}, {bool_true}, {bool_true}, {bool_true})
+            ''', (admin_nome, admin_email, senha_hash))
         else:
-            conn.execute('''
-                CREATE TABLE IF NOT EXISTS clientes (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    razao_social TEXT NOT NULL,
-                    cnpj TEXT NOT NULL,
-                    cnae_principal TEXT,
-                    contato TEXT,
-                    validade_cnd_federal TEXT,
-                    validade_cnd_estadual TEXT,
-                    validade_cnd_fgts TEXT,
-                    validade_cnd_trabalhista TEXT
-                )
-            ''')
-            conn.execute('''
-                CREATE TABLE IF NOT EXISTS licitacoes (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    cliente_id INTEGER,
-                    orgao TEXT NOT NULL,
-                    numero_edital TEXT NOT NULL,
-                    objeto TEXT NOT NULL,
-                    portal TEXT,
-                    link_edital TEXT DEFAULT '',
-                    data_esclarecimento TEXT DEFAULT '',
-                    data_disputa TEXT,
-                    valor_referencia REAL DEFAULT 0,
-                    valor_estimado REAL DEFAULT 0,
-                    valor_arrematado REAL DEFAULT 0,
-                    status TEXT DEFAULT 'Analisando Edital',
-                    observacoes TEXT,
-                    FOREIGN KEY (cliente_id) REFERENCES clientes (id)
-                )
-            ''')
-            conn.execute('''
-                CREATE TABLE IF NOT EXISTS usuarios (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    nome TEXT NOT NULL,
-                    email TEXT NOT NULL UNIQUE,
-                    senha_hash TEXT NOT NULL,
-                    perfil TEXT NOT NULL DEFAULT 'viewer',
-                    precisa_trocar_senha INTEGER NOT NULL DEFAULT 1,
-                    ativo INTEGER NOT NULL DEFAULT 1,
-                    acesso_licitacoes INTEGER NOT NULL DEFAULT 1,
-                    acesso_cultural INTEGER NOT NULL DEFAULT 1
-                )
-            ''')
-            conn.execute('''
-                CREATE TABLE IF NOT EXISTS projetos_culturais (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    edital TEXT NOT NULL,
-                    titulo_projeto TEXT NOT NULL,
-                    proponente TEXT DEFAULT '',
-                    municipio_rs TEXT NOT NULL,
-                    data_fim_inscricao TEXT DEFAULT '',
-                    data_recurso TEXT DEFAULT '',
-                    prazo_conclusao_projeto TEXT DEFAULT '',
-                    valor_solicitado REAL DEFAULT 0,
-                    valor_aprovado REAL DEFAULT 0,
-                    status TEXT DEFAULT 'Elaboração',
-                    dt_abertura_inscricoes TEXT DEFAULT '',
-                    dt_impugnacao TEXT DEFAULT '',
-                    dt_envio_proposta TEXT DEFAULT '',
-                    dt_selecao TEXT DEFAULT '',
-                    dt_recurso TEXT DEFAULT '',
-                    dt_classificacao TEXT DEFAULT '',
-                    dt_habilitacao TEXT DEFAULT '',
-                    dt_execucao TEXT DEFAULT '',
-                    dt_prestacao_contas TEXT DEFAULT '',
-                    observacoes TEXT DEFAULT ''
-                )
-            ''')
-            conn.execute('''
-                CREATE TABLE IF NOT EXISTS cultural_certidoes (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    projeto_id INTEGER,
-                    nome_documento TEXT NOT NULL,
-                    orgao_emissor TEXT DEFAULT '',
-                    data_emissao TEXT DEFAULT '',
-                    data_vencimento TEXT NOT NULL,
-                    arquivo_nome TEXT DEFAULT '',
-                    arquivo_path TEXT DEFAULT '',
-                    observacoes TEXT DEFAULT '',
-                    FOREIGN KEY (projeto_id) REFERENCES projetos_culturais (id) ON DELETE CASCADE
-                )
-            ''')
-            conn.execute('''
-                CREATE TABLE IF NOT EXISTS cultural_custos (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    projeto_id INTEGER,
-                    rubrica TEXT NOT NULL,
-                    categoria TEXT DEFAULT 'Produção',
-                    unidade TEXT DEFAULT 'Unidade',
-                    quantidade REAL DEFAULT 1,
-                    valor_unitario REAL DEFAULT 0,
-                    valor_total REAL DEFAULT 0,
-                    valor_executado REAL DEFAULT 0,
-                    observacoes TEXT DEFAULT '',
-                    FOREIGN KEY (projeto_id) REFERENCES projetos_culturais (id) ON DELETE CASCADE
-                )
-            ''')
-            conn.execute('''
-                CREATE TABLE IF NOT EXISTS cultural_documentos (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    projeto_id INTEGER,
-                    etapa TEXT NOT NULL DEFAULT 'habilitacao',
-                    tipo_documento TEXT NOT NULL,
-                    titulo TEXT NOT NULL,
-                    arquivo_nome TEXT DEFAULT '',
-                    arquivo_path TEXT DEFAULT '',
-                    link_url TEXT DEFAULT '',
-                    valor_comprovante REAL DEFAULT 0,
-                    data_documento TEXT DEFAULT '',
-                    criado_em TEXT DEFAULT '',
-                    FOREIGN KEY (projeto_id) REFERENCES projetos_culturais (id) ON DELETE CASCADE
-                )
-            ''')
+            conn.execute(f'''
+                UPDATE usuarios
+                SET perfil = 'admin', ativo = {bool_true}, acesso_licitacoes = {bool_true}, acesso_cultural = {bool_true}
+                WHERE LOWER(email) = ?
+            ''', (admin_email,))
+
         conn.commit()
-        _garantir_colunas_existentes(conn)
-        _garantir_usuario_inicial(conn)
     finally:
         conn.close()
 
 
-_DB_INITIALIZED = False
-
-
-def ensure_db_ready():
-    global _DB_INITIALIZED
-    if not _DB_INITIALIZED:
-        init_db()
-        _DB_INITIALIZED = True
-
-
 try:
-    ensure_db_ready()
+    init_db()
 except Exception as exc:
-    app.logger.warning(f"Falha inicial em ensure_db_ready(): {exc}")
+    app.logger.warning(f"init_db aviso inicial: {exc}")
 
 
-@app.before_request
-def _before_any_request():
-    if request.endpoint == 'static':
-        return
+def _criar_token_sessao(user_row):
+    from itsdangerous import URLSafeTimedSerializer
+    s = URLSafeTimedSerializer(app.config['SECRET_KEY'])
+    return s.dumps({'user_id': user_row['id'], 'perfil': user_row['perfil']})
+
+
+def _ler_token_sessao(token):
+    if not token:
+        return None
+    from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
+    s = URLSafeTimedSerializer(app.config['SECRET_KEY'])
     try:
-        ensure_db_ready()
-    except Exception as exc:
-        return jsonify({'error': f'Erro ao inicializar banco de dados: {exc}'}), 500
-
-
-def _to_float(valor, padrao=0.0):
-    if valor is None or valor == '':
-        return float(padrao)
-    if isinstance(valor, (int, float)):
-        return float(valor)
-    texto = str(valor).strip().replace('R$', '').replace(' ', '')
-    if ',' in texto and '.' in texto:
-        texto = texto.replace('.', '').replace(',', '.')
-    elif ',' in texto:
-        texto = texto.replace(',', '.')
-    return float(texto)
+        return s.loads(token, max_age=60 * 60 * 24 * 7)
+    except (BadSignature, SignatureExpired):
+        return None
 
 
 def _usuario_atual():
-    user_id = session.get('user_id')
-    if not user_id:
+    token = request.cookies.get(AUTH_COOKIE_NAME)
+    payload = _ler_token_sessao(token)
+    if not payload or not payload.get('user_id'):
         return None
+
     conn = get_db_connection()
     try:
         row = conn.execute(
-            '''SELECT id, nome, email, perfil, precisa_trocar_senha, ativo,
-                      acesso_licitacoes, acesso_cultural
-               FROM usuarios WHERE id = ?''',
-            (user_id,)
+            'SELECT id, nome, email, perfil, precisa_trocar_senha, ativo, acesso_licitacoes, acesso_cultural FROM usuarios WHERE id = ?',
+            (payload['user_id'],)
         ).fetchone()
-        if not row or not bool(row['ativo']):
-            session.clear()
+        if not row:
             return None
         user = dict(row)
+        if not user.get('ativo'):
+            return None
+        user['precisa_trocar_senha'] = bool(user.get('precisa_trocar_senha'))
         user['acesso_licitacoes'] = bool(user.get('acesso_licitacoes', True))
         user['acesso_cultural'] = bool(user.get('acesso_cultural', True))
         return user
@@ -439,59 +430,42 @@ def _usuario_atual():
         conn.close()
 
 
-def login_required(f):
-    @wraps(f)
-    def decorated(*args, **kwargs):
+def login_required(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
         user = _usuario_atual()
         if not user:
             return jsonify({'error': 'Não autenticado'}), 401
-        if bool(user.get('precisa_trocar_senha')) and request.endpoint != 'trocar_senha':
+        if user['precisa_trocar_senha'] and request.endpoint not in ('trocar_senha', 'logout', 'auth_me'):
             return jsonify({'error': 'Troca de senha obrigatória no primeiro acesso', 'precisa_trocar_senha': True}), 428
         request.current_user = user
-        return f(*args, **kwargs)
-    return decorated
+        return fn(*args, **kwargs)
+    return wrapper
 
 
-def admin_required(f):
-    @wraps(f)
+def admin_required(fn):
+    @wraps(fn)
     @login_required
-    def decorated(*args, **kwargs):
+    def wrapper(*args, **kwargs):
         if request.current_user.get('perfil') != 'admin':
             return jsonify({'error': 'Acesso restrito a administradores'}), 403
-        return f(*args, **kwargs)
-    return decorated
+        return fn(*args, **kwargs)
+    return wrapper
 
 
 def modulo_required(modulo):
-    def decorator(f):
-        @wraps(f)
+    def decorator(fn):
+        @wraps(fn)
         @login_required
-        def decorated(*args, **kwargs):
+        def wrapper(*args, **kwargs):
             user = request.current_user
-            if user.get('perfil') == 'admin':
-                return f(*args, **kwargs)
-            if modulo == 'licitacoes' and not user.get('acesso_licitacoes'):
-                return jsonify({'error': 'Módulo de Licitações não liberado para este usuário'}), 403
-            if modulo == 'cultural' and not user.get('acesso_cultural'):
-                return jsonify({'error': 'Módulo de Produções Culturais não liberado para este usuário'}), 403
-            return f(*args, **kwargs)
-        return decorated
+            if modulo == 'licitacoes' and not user.get('acesso_licitacoes', True):
+                return jsonify({'error': 'Você não tem permissão para acessar o módulo de Licitações'}), 403
+            if modulo == 'cultural' and not user.get('acesso_cultural', False):
+                return jsonify({'error': 'Você não tem permissão para acessar o módulo de Produções Culturais'}), 403
+            return fn(*args, **kwargs)
+        return wrapper
     return decorator
-
-
-def _salvar_arquivo_local(file_storage, subpasta='geral'):
-    if not file_storage or not file_storage.filename:
-        return '', ''
-    nome_seguro = secure_filename(file_storage.filename)
-    if not nome_seguro:
-        nome_seguro = 'documento.bin'
-    pasta_destino = os.path.join(UPLOAD_FOLDER, subpasta)
-    os.makedirs(pasta_destino, exist_ok=True)
-    nome_unico = f"{uuid.uuid4().hex[:10]}_{nome_seguro}"
-    caminho_completo = os.path.join(pasta_destino, nome_unico)
-    file_storage.save(caminho_completo)
-    caminho_relativo = f"{subpasta}/{nome_unico}"
-    return file_storage.filename, caminho_relativo
 
 
 @app.route('/')
@@ -499,14 +473,14 @@ def index():
     return render_template('index.html')
 
 
-@app.route('/uploads/<path:filename>')
+@app.route('/uploads/<path:subpath>')
 @login_required
-def baixar_upload(filename):
-    return send_from_directory(UPLOAD_FOLDER, filename)
+def baixar_upload(subpath):
+    return send_from_directory(app.config['UPLOAD_FOLDER'], subpath, as_attachment=False)
 
 
 # ==============================================================================
-# AUTENTICAÇÃO E GESTÃO DE USUÁRIOS / PERMISSÕES DE MÓDULOS
+# AUTENTICAÇÃO E GESTÃO DE USUÁRIOS
 # ==============================================================================
 
 @app.route('/api/auth/login', methods=['POST'])
@@ -514,48 +488,64 @@ def login():
     data = request.get_json(silent=True) or {}
     email = (data.get('email') or '').strip().lower()
     senha = data.get('senha') or ''
+
     if not email or not senha:
         return jsonify({'error': 'Informe e-mail e senha'}), 400
 
     conn = get_db_connection()
     try:
         row = conn.execute(
-            '''SELECT id, nome, email, senha_hash, perfil, precisa_trocar_senha, ativo,
-                      acesso_licitacoes, acesso_cultural
-               FROM usuarios WHERE LOWER(email) = ?''',
+            'SELECT id, nome, email, senha_hash, perfil, precisa_trocar_senha, ativo, acesso_licitacoes, acesso_cultural FROM usuarios WHERE LOWER(email) = ?',
             (email,)
         ).fetchone()
-        if not row or not bool(row['ativo']) or not check_password_hash(row['senha_hash'], senha):
+        if not row:
             return jsonify({'error': 'E-mail ou senha inválidos'}), 401
 
-        session.clear()
-        session['user_id'] = row['id']
-        return jsonify({
-            'user': {
-                'id': row['id'],
-                'nome': row['nome'],
-                'email': row['email'],
-                'perfil': row['perfil'],
-                'precisa_trocar_senha': bool(row['precisa_trocar_senha']),
-                'acesso_licitacoes': bool(row['acesso_licitacoes']),
-                'acesso_cultural': bool(row['acesso_cultural'])
-            }
-        })
+        user = dict(row)
+        if not user.get('ativo'):
+            return jsonify({'error': 'Usuário desativado. Contate o administrador.'}), 403
+
+        if not check_password_hash(user['senha_hash'], senha):
+            return jsonify({'error': 'E-mail ou senha inválidos'}), 401
+
+        user_safe = {
+            'id': user['id'],
+            'nome': user['nome'],
+            'email': user['email'],
+            'perfil': user['perfil'],
+            'precisa_trocar_senha': bool(user['precisa_trocar_senha']),
+            'acesso_licitacoes': bool(user.get('acesso_licitacoes', True)),
+            'acesso_cultural': bool(user.get('acesso_cultural', True)),
+        }
+        token = _criar_token_sessao(user_safe)
+        resp = make_response(jsonify({'authenticated': True, 'user': user_safe}))
+        is_https = request.is_secure or request.headers.get('X-Forwarded-Proto', '').lower() == 'https'
+        resp.set_cookie(
+            AUTH_COOKIE_NAME,
+            token,
+            httponly=True,
+            samesite='Lax',
+            secure=is_https,
+            max_age=60 * 60 * 24 * 7,
+            path='/'
+        )
+        return resp
     finally:
         conn.close()
 
 
 @app.route('/api/auth/logout', methods=['POST'])
 def logout():
-    session.clear()
-    return jsonify({'status': 'logged_out'})
+    resp = make_response(jsonify({'authenticated': False}))
+    resp.delete_cookie(AUTH_COOKIE_NAME, path='/')
+    return resp
 
 
 @app.route('/api/auth/me', methods=['GET'])
-def me():
+def auth_me():
     user = _usuario_atual()
     if not user:
-        return jsonify({'authenticated': False, 'user': None}), 200
+        return jsonify({'authenticated': False, 'user': None})
     return jsonify({
         'authenticated': True,
         'user': {
@@ -563,9 +553,9 @@ def me():
             'nome': user['nome'],
             'email': user['email'],
             'perfil': user['perfil'],
-            'precisa_trocar_senha': bool(user.get('precisa_trocar_senha')),
-            'acesso_licitacoes': bool(user.get('acesso_licitacoes', True)),
-            'acesso_cultural': bool(user.get('acesso_cultural', True))
+            'precisa_trocar_senha': user['precisa_trocar_senha'],
+            'acesso_licitacoes': user['acesso_licitacoes'],
+            'acesso_cultural': user['acesso_cultural'],
         }
     })
 
@@ -578,79 +568,72 @@ def trocar_senha():
     if len(nova_senha) < 6:
         return jsonify({'error': 'A nova senha deve ter pelo menos 6 caracteres'}), 400
 
-    senha_hash = generate_password_hash(nova_senha)
+    novo_hash = generate_password_hash(nova_senha)
     conn = get_db_connection()
     try:
         if is_postgres():
             conn.execute(
                 'UPDATE usuarios SET senha_hash = ?, precisa_trocar_senha = FALSE WHERE id = ?',
-                (senha_hash, request.current_user['id'])
+                (novo_hash, request.current_user['id'])
             )
         else:
             conn.execute(
                 'UPDATE usuarios SET senha_hash = ?, precisa_trocar_senha = 0 WHERE id = ?',
-                (senha_hash, request.current_user['id'])
+                (novo_hash, request.current_user['id'])
             )
         conn.commit()
-        return jsonify({'status': 'password_updated', 'precisa_trocar_senha': False})
+        return jsonify({'status': 'password_updated'})
     finally:
         conn.close()
 
 
 @app.route('/api/usuarios', methods=['GET', 'POST'])
 @admin_required
-def handle_usuarios():
+def gerenciar_usuarios():
     conn = get_db_connection()
     try:
         if request.method == 'GET':
             rows = conn.execute(
-                '''SELECT id, nome, email, perfil, precisa_trocar_senha, ativo,
-                          acesso_licitacoes, acesso_cultural
-                   FROM usuarios ORDER BY nome'''
+                'SELECT id, nome, email, perfil, precisa_trocar_senha, ativo, acesso_licitacoes, acesso_cultural FROM usuarios ORDER BY id ASC'
             ).fetchall()
-            return jsonify([
-                {
-                    'id': r['id'],
-                    'nome': r['nome'],
-                    'email': r['email'],
-                    'perfil': r['perfil'],
-                    'precisa_trocar_senha': bool(r['precisa_trocar_senha']),
-                    'ativo': bool(r['ativo']),
-                    'acesso_licitacoes': bool(r['acesso_licitacoes']),
-                    'acesso_cultural': bool(r['acesso_cultural'])
-                }
-                for r in rows
-            ])
+            lista = []
+            for r in rows:
+                d = dict(r)
+                d['precisa_trocar_senha'] = bool(d.get('precisa_trocar_senha'))
+                d['ativo'] = bool(d.get('ativo'))
+                d['acesso_licitacoes'] = bool(d.get('acesso_licitacoes', True))
+                d['acesso_cultural'] = bool(d.get('acesso_cultural', True))
+                lista.append(d)
+            return jsonify(lista)
 
-        if request.method == 'POST':
-            data = request.get_json(silent=True) or {}
-            nome = (data.get('nome') or '').strip()
-            email = (data.get('email') or '').strip().lower()
-            senha_provisoria = data.get('senha_provisoria') or ''
-            perfil = data.get('perfil') if data.get('perfil') in ('admin', 'viewer') else 'viewer'
-            acesso_lic = bool(data.get('acesso_licitacoes', True))
-            acesso_cult = bool(data.get('acesso_cultural', True))
+        data = request.get_json(silent=True) or {}
+        nome = (data.get('nome') or '').strip()
+        email = (data.get('email') or '').strip().lower()
+        senha_provisoria = data.get('senha_provisoria') or ''
+        perfil = data.get('perfil') if data.get('perfil') in ('admin', 'viewer') else 'viewer'
+        acesso_lic = bool(data.get('acesso_licitacoes', True))
+        acesso_cult = bool(data.get('acesso_cultural', True))
 
-            if not nome or not email or len(senha_provisoria) < 6:
-                return jsonify({'error': 'Preencha nome, e-mail e senha provisória (mín. 6 caracteres)'}), 400
+        if not nome or not email or len(senha_provisoria) < 6:
+            return jsonify({'error': 'Preencha nome, e-mail e senha provisória (mín. 6 caracteres)'}), 400
 
-            existente = conn.execute('SELECT id FROM usuarios WHERE LOWER(email) = ?', (email,)).fetchone()
-            if existente:
-                return jsonify({'error': 'Já existe um usuário com este e-mail'}), 409
+        existente = conn.execute('SELECT id FROM usuarios WHERE LOWER(email) = ?', (email,)).fetchone()
+        if existente:
+            return jsonify({'error': 'Já existe um usuário com este e-mail'}), 409
 
-            senha_hash = generate_password_hash(senha_provisoria)
-            if is_postgres():
-                conn.execute('''
-                    INSERT INTO usuarios (nome, email, senha_hash, perfil, precisa_trocar_senha, ativo, acesso_licitacoes, acesso_cultural)
-                    VALUES (?, ?, ?, ?, TRUE, TRUE, ?, ?)
-                ''', (nome, email, senha_hash, perfil, acesso_lic, acesso_cult))
-            else:
-                conn.execute('''
-                    INSERT INTO usuarios (nome, email, senha_hash, perfil, precisa_trocar_senha, ativo, acesso_licitacoes, acesso_cultural)
-                    VALUES (?, ?, ?, ?, 1, 1, ?, ?)
-                ''', (nome, email, senha_hash, perfil, 1 if acesso_lic else 0, 1 if acesso_cult else 0))
-            conn.commit()
-            return jsonify({'status': 'created'}), 201
+        senha_hash = generate_password_hash(senha_provisoria)
+        if is_postgres():
+            conn.execute('''
+                INSERT INTO usuarios (nome, email, senha_hash, perfil, precisa_trocar_senha, ativo, acesso_licitacoes, acesso_cultural)
+                VALUES (?, ?, ?, ?, TRUE, TRUE, ?, ?)
+            ''', (nome, email, senha_hash, perfil, acesso_lic, acesso_cult))
+        else:
+            conn.execute('''
+                INSERT INTO usuarios (nome, email, senha_hash, perfil, precisa_trocar_senha, ativo, acesso_licitacoes, acesso_cultural)
+                VALUES (?, ?, ?, ?, 1, 1, ?, ?)
+            ''', (nome, email, senha_hash, perfil, 1 if acesso_lic else 0, 1 if acesso_cult else 0))
+        conn.commit()
+        return jsonify({'status': 'created'}), 201
     finally:
         conn.close()
 
@@ -741,7 +724,8 @@ def handle_clientes():
             data.get('validade_cnd_trabalhista') or ''
         ))
         conn.commit()
-        return jsonify({'status': 'success', 'id': getattr(cur, 'lastrowid', None)}), 201
+        novo_id = _extrair_id_inserido(cur, conn, 'clientes')
+        return jsonify({'status': 'success', 'id': novo_id}), 201
     except Exception as exc:
         conn.rollback()
         return jsonify({'error': f'Erro ao processar cliente: {exc}'}), 500
@@ -786,9 +770,9 @@ def handle_licitacoes():
         data = request.get_json(silent=True) or {}
         orgao = (data.get('orgao') or '').strip()
         numero_edital = (data.get('numero_edital') or '').strip()
-        objeto = (data.get('objeto') or '').strip()
-        if not orgao or not numero_edital or not objeto:
-            return jsonify({'error': 'Órgão, número do edital e objeto são obrigatórios'}), 400
+        objeto = (data.get('objeto') or '').strip() or f"Edital {numero_edital} - {orgao}"
+        if not orgao or not numero_edital:
+            return jsonify({'error': 'Órgão e número do edital são obrigatórios'}), 400
 
         raw_cliente_id = data.get('cliente_id')
         cliente_id = None
@@ -825,7 +809,8 @@ def handle_licitacoes():
             data.get('observacoes') or ''
         ))
         conn.commit()
-        return jsonify({'status': 'success', 'id': getattr(cur, 'lastrowid', None)}), 201
+        novo_id = _extrair_id_inserido(cur, conn, 'licitacoes')
+        return jsonify({'status': 'success', 'id': novo_id}), 201
     except Exception as exc:
         conn.rollback()
         return jsonify({'error': f'Erro ao salvar licitação: {exc}'}), 500
@@ -877,7 +862,7 @@ def update_delete_licitacao(id):
 
 
 # ==============================================================================
-# MÓDULO 2: PRODUÇÕES CULTURAIS
+# MÓDULO 2: PRODUÇÕES CULTURAIS (COMPATÍVEL COM /api/culturais E /api/cultural)
 # ==============================================================================
 
 def _calcular_alerta_vencimento(data_venc_str):
@@ -898,6 +883,246 @@ def _calcular_alerta_vencimento(data_venc_str):
         return {'status_alerta': 'Data inválida', 'dias_restantes': None, 'nivel': 'secondary'}
 
 
+def _parse_cronograma(row):
+    cronograma = {}
+    raw_json = row.get('cronograma_json')
+    if raw_json:
+        try:
+            parsed = json.loads(raw_json) if isinstance(raw_json, str) else raw_json
+            if isinstance(parsed, dict):
+                cronograma.update(parsed)
+        except Exception:
+            pass
+
+    mapa_colunas = {
+        'abertura': row.get('dt_abertura_inscricoes') or '',
+        'impugnacao': row.get('dt_impugnacao') or '',
+        'envio_proposta': row.get('dt_envio_proposta') or '',
+        'selecao': row.get('dt_selecao') or '',
+        'recurso': row.get('dt_recurso') or '',
+        'classificacao': row.get('dt_classificacao') or '',
+        'habilitacao': row.get('dt_habilitacao') or '',
+        'execucao': row.get('dt_execucao') or '',
+        'prestacao_contas': row.get('dt_prestacao_contas') or '',
+    }
+    for k, v in mapa_colunas.items():
+        if v and not cronograma.get(k):
+            cronograma[k] = v
+    return cronograma
+
+
+def _montar_projeto_cultural(row, certidoes_all, custos_all, docs_all):
+    pid = row['id']
+    certs = []
+    for c in certidoes_all:
+        if c['projeto_id'] == pid:
+            item_c = dict(c)
+            item_c['nome'] = item_c.get('nome_documento') or ''
+            item_c['arquivo_url'] = _url_upload(item_c.get('arquivo_path'))
+            item_c.update(_calcular_alerta_vencimento(item_c.get('data_vencimento')))
+            certs.append(item_c)
+
+    custos = []
+    for x in custos_all:
+        if x['projeto_id'] == pid:
+            item_x = dict(x)
+            qtd = _to_float(item_x.get('quantidade'), 1)
+            v_unit = _to_float(item_x.get('valor_unitario'), 0)
+            v_tot = _to_float(item_x.get('valor_total'), qtd * v_unit)
+            item_x['item'] = item_x.get('rubrica') or ''
+            item_x['quantidade'] = qtd
+            item_x['valor_unitario'] = v_unit
+            item_x['valor_total'] = v_tot
+            custos.append(item_x)
+
+    docs = []
+    for d in docs_all:
+        if d['projeto_id'] == pid:
+            item_d = dict(d)
+            item_d['categoria'] = item_d.get('tipo_documento') or 'Nota Fiscal'
+            item_d['descricao'] = item_d.get('titulo') or ''
+            item_d['url_externa'] = item_d.get('link_url') or ''
+            item_d['arquivo_url'] = _url_upload(item_d.get('arquivo_path'))
+            docs.append(item_d)
+
+    p = dict(row)
+    p['titulo'] = p.get('titulo_projeto') or ''
+    p['prazo_conclusao'] = p.get('prazo_conclusao_projeto') or ''
+    p['valor_contemplado'] = _to_float(p.get('valor_aprovado'), 0)
+    p['valor_solicitado'] = _to_float(p.get('valor_solicitado'), 0)
+    p['cronograma'] = _parse_cronograma(p)
+    p['certidoes'] = certs
+    p['custos'] = custos
+    p['documentos'] = docs
+    p['total_orcado'] = sum(_to_float(x.get('valor_total'), 0) for x in custos)
+    p['total_executado'] = sum(_to_float(x.get('valor_executado'), 0) for x in custos)
+    p['alertas_certidoes'] = sum(1 for c in certs if c['nivel'] in ('danger', 'warning'))
+    return p
+
+
+def _listar_projetos_culturais_db(conn, projeto_id=None):
+    if projeto_id is not None:
+        proj_rows = [dict(r) for r in conn.execute(
+            'SELECT * FROM projetos_culturais WHERE id = ?', (projeto_id,)
+        ).fetchall()]
+    else:
+        proj_rows = [dict(r) for r in conn.execute(
+            'SELECT * FROM projetos_culturais ORDER BY id DESC'
+        ).fetchall()]
+
+    certidoes = [dict(r) for r in conn.execute(
+        'SELECT * FROM cultural_certidoes ORDER BY data_vencimento ASC, id ASC'
+    ).fetchall()]
+    custos = [dict(r) for r in conn.execute(
+        'SELECT * FROM cultural_custos ORDER BY id ASC'
+    ).fetchall()]
+    documentos = [dict(r) for r in conn.execute(
+        'SELECT * FROM cultural_documentos ORDER BY id DESC'
+    ).fetchall()]
+
+    return [_montar_projeto_cultural(r, certidoes, custos, documentos) for r in proj_rows]
+
+
+def _criar_projeto_cultural_db(conn, data):
+    titulo = (data.get('titulo') or data.get('titulo_projeto') or '').strip()
+    edital = (data.get('edital') or '').strip()
+    if not titulo or not edital:
+        return None, jsonify({'error': 'Título do projeto e edital são obrigatórios'}), 400
+
+    proponente = (data.get('proponente') or '').strip()
+    municipio_rs = (data.get('municipio_rs') or '').strip() or 'Porto Alegre'
+    link_edital = (data.get('link_edital') or '').strip()
+    data_fim_inscricao = data.get('data_fim_inscricao') or ''
+    data_recurso = data.get('data_recurso') or ''
+    prazo_conclusao = data.get('prazo_conclusao') or data.get('prazo_conclusao_projeto') or ''
+    valor_solicitado = _to_float(data.get('valor_solicitado'), 0)
+    valor_contemplado = _to_float(data.get('valor_contemplado') if data.get('valor_contemplado') is not None else data.get('valor_aprovado'), 0)
+    status = data.get('status') or 'Em Elaboração'
+    cronograma = data.get('cronograma') if isinstance(data.get('cronograma'), dict) else {}
+    cronograma_json = json.dumps(cronograma, ensure_ascii=False)
+
+    cur = conn.execute('''
+        INSERT INTO projetos_culturais (
+            edital, titulo_projeto, proponente, municipio_rs, link_edital,
+            data_fim_inscricao, data_recurso, prazo_conclusao_projeto,
+            valor_solicitado, valor_aprovado, status,
+            dt_abertura_inscricoes, dt_impugnacao, dt_envio_proposta,
+            dt_selecao, dt_recurso, dt_classificacao,
+            dt_habilitacao, dt_execucao, dt_prestacao_contas,
+            cronograma_json, observacoes
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ''', (
+        edital,
+        titulo,
+        proponente,
+        municipio_rs,
+        link_edital,
+        data_fim_inscricao,
+        data_recurso,
+        prazo_conclusao,
+        valor_solicitado,
+        valor_contemplado,
+        status,
+        data.get('dt_abertura_inscricoes') or cronograma.get('abertura') or '',
+        data.get('dt_impugnacao') or cronograma.get('impugnacao') or '',
+        data.get('dt_envio_proposta') or cronograma.get('envio_proposta') or '',
+        data.get('dt_selecao') or cronograma.get('selecao') or '',
+        data.get('dt_recurso') or cronograma.get('recurso') or data_recurso or '',
+        data.get('dt_classificacao') or cronograma.get('classificacao') or '',
+        data.get('dt_habilitacao') or cronograma.get('habilitacao') or '',
+        data.get('dt_execucao') or cronograma.get('execucao') or '',
+        data.get('dt_prestacao_contas') or cronograma.get('prestacao_contas') or '',
+        cronograma_json,
+        data.get('observacoes') or ''
+    ))
+    conn.commit()
+    novo_id = _extrair_id_inserido(cur, conn, 'projetos_culturais')
+    return novo_id, None, None
+
+
+def _atualizar_projeto_cultural_db(conn, projeto_id, data):
+    existente = conn.execute('SELECT * FROM projetos_culturais WHERE id = ?', (projeto_id,)).fetchone()
+    if not existente:
+        return jsonify({'error': 'Projeto cultural não encontrado'}), 404
+
+    atual = dict(existente)
+    titulo = (data.get('titulo') or data.get('titulo_projeto') or atual.get('titulo_projeto') or '').strip()
+    edital = (data.get('edital') or atual.get('edital') or '').strip()
+    proponente = (data.get('proponente') if 'proponente' in data else atual.get('proponente') or '').strip()
+    municipio_rs = (data.get('municipio_rs') if 'municipio_rs' in data else atual.get('municipio_rs') or '').strip()
+    link_edital = (data.get('link_edital') if 'link_edital' in data else atual.get('link_edital') or '').strip()
+    data_fim_inscricao = data.get('data_fim_inscricao') if 'data_fim_inscricao' in data else (atual.get('data_fim_inscricao') or '')
+    data_recurso = data.get('data_recurso') if 'data_recurso' in data else (atual.get('data_recurso') or '')
+    prazo_conclusao = (
+        data.get('prazo_conclusao')
+        if 'prazo_conclusao' in data
+        else (data.get('prazo_conclusao_projeto') if 'prazo_conclusao_projeto' in data else (atual.get('prazo_conclusao_projeto') or ''))
+    )
+    valor_solicitado = _to_float(data.get('valor_solicitado'), _to_float(atual.get('valor_solicitado'), 0))
+    raw_contemplado = data.get('valor_contemplado') if 'valor_contemplado' in data else data.get('valor_aprovado')
+    valor_contemplado = _to_float(raw_contemplado, _to_float(atual.get('valor_aprovado'), 0)) if raw_contemplado is not None else _to_float(atual.get('valor_aprovado'), 0)
+    status = data.get('status') or atual.get('status') or 'Em Elaboração'
+
+    cronograma = _parse_cronograma(atual)
+    if isinstance(data.get('cronograma'), dict):
+        cronograma.update(data['cronograma'])
+    cronograma_json = json.dumps(cronograma, ensure_ascii=False)
+
+    conn.execute('''
+        UPDATE projetos_culturais
+        SET edital = ?,
+            titulo_projeto = ?,
+            proponente = ?,
+            municipio_rs = ?,
+            link_edital = ?,
+            data_fim_inscricao = ?,
+            data_recurso = ?,
+            prazo_conclusao_projeto = ?,
+            valor_solicitado = ?,
+            valor_aprovado = ?,
+            status = ?,
+            dt_abertura_inscricoes = ?,
+            dt_impugnacao = ?,
+            dt_envio_proposta = ?,
+            dt_selecao = ?,
+            dt_recurso = ?,
+            dt_classificacao = ?,
+            dt_habilitacao = ?,
+            dt_execucao = ?,
+            dt_prestacao_contas = ?,
+            cronograma_json = ?,
+            observacoes = ?
+        WHERE id = ?
+    ''', (
+        edital,
+        titulo,
+        proponente,
+        municipio_rs,
+        link_edital,
+        data_fim_inscricao,
+        data_recurso,
+        prazo_conclusao,
+        valor_solicitado,
+        valor_contemplado,
+        status,
+        cronograma.get('abertura', atual.get('dt_abertura_inscricoes') or ''),
+        cronograma.get('impugnacao', atual.get('dt_impugnacao') or ''),
+        cronograma.get('envio_proposta', atual.get('dt_envio_proposta') or ''),
+        cronograma.get('selecao', atual.get('dt_selecao') or ''),
+        cronograma.get('recurso', atual.get('dt_recurso') or ''),
+        cronograma.get('classificacao', atual.get('dt_classificacao') or ''),
+        cronograma.get('habilitacao', atual.get('dt_habilitacao') or ''),
+        cronograma.get('execucao', atual.get('dt_execucao') or ''),
+        cronograma.get('prestacao_contas', atual.get('dt_prestacao_contas') or ''),
+        cronograma_json,
+        data.get('observacoes') if 'observacoes' in data else (atual.get('observacoes') or ''),
+        projeto_id
+    ))
+    conn.commit()
+    return None
+
+
+@app.route('/api/culturais', methods=['GET', 'POST'])
 @app.route('/api/cultural/projetos', methods=['GET', 'POST'])
 @modulo_required('cultural')
 def handle_projetos_culturais():
@@ -907,69 +1132,15 @@ def handle_projetos_culturais():
     conn = get_db_connection()
     try:
         if request.method == 'GET':
-            projetos = [dict(r) for r in conn.execute(
-                'SELECT * FROM projetos_culturais ORDER BY id DESC'
-            ).fetchall()]
-
-            certidoes = [dict(r) for r in conn.execute(
-                'SELECT * FROM cultural_certidoes ORDER BY data_vencimento ASC'
-            ).fetchall()]
-            for c in certidoes:
-                c.update(_calcular_alerta_vencimento(c.get('data_vencimento')))
-
-            custos = [dict(r) for r in conn.execute(
-                'SELECT * FROM cultural_custos ORDER BY id ASC'
-            ).fetchall()]
-
-            documentos = [dict(r) for r in conn.execute(
-                'SELECT * FROM cultural_documentos ORDER BY id DESC'
-            ).fetchall()]
-
-            for p in projetos:
-                pid = p['id']
-                p['certidoes'] = [c for c in certidoes if c['projeto_id'] == pid]
-                p['custos'] = [c for c in custos if c['projeto_id'] == pid]
-                p['documentos'] = [d for d in documentos if d['projeto_id'] == pid]
-                p['total_orcado'] = sum(float(x.get('valor_total') or 0) for x in p['custos'])
-                p['total_executado'] = sum(float(x.get('valor_executado') or 0) for x in p['custos'])
-                p['alertas_certidoes'] = sum(1 for c in p['certidoes'] if c['nivel'] in ('danger', 'warning'))
-
-            return jsonify(projetos)
+            return jsonify(_listar_projetos_culturais_db(conn))
 
         data = request.get_json(silent=True) or {}
-        conn.execute('''
-            INSERT INTO projetos_culturais (
-                edital, titulo_projeto, proponente, municipio_rs,
-                data_fim_inscricao, data_recurso, prazo_conclusao_projeto,
-                valor_solicitado, valor_aprovado, status,
-                dt_abertura_inscricoes, dt_impugnacao, dt_envio_proposta,
-                dt_selecao, dt_recurso, dt_classificacao,
-                dt_habilitacao, dt_execucao, dt_prestacao_contas, observacoes
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ''', (
-            (data.get('edital') or '').strip(),
-            (data.get('titulo_projeto') or '').strip(),
-            (data.get('proponente') or '').strip(),
-            (data.get('municipio_rs') or '').strip(),
-            data.get('data_fim_inscricao') or '',
-            data.get('data_recurso') or '',
-            data.get('prazo_conclusao_projeto') or '',
-            _to_float(data.get('valor_solicitado'), 0),
-            _to_float(data.get('valor_aprovado'), 0),
-            data.get('status') or 'Elaboração',
-            data.get('dt_abertura_inscricoes') or '',
-            data.get('dt_impugnacao') or '',
-            data.get('dt_envio_proposta') or '',
-            data.get('dt_selecao') or '',
-            data.get('dt_recurso') or data.get('data_recurso') or '',
-            data.get('dt_classificacao') or '',
-            data.get('dt_habilitacao') or '',
-            data.get('dt_execucao') or '',
-            data.get('dt_prestacao_contas') or '',
-            data.get('observacoes') or ''
-        ))
-        conn.commit()
-        return jsonify({'status': 'created'}), 201
+        novo_id, err_resp, err_code = _criar_projeto_cultural_db(conn, data)
+        if err_resp:
+            return err_resp, err_code
+        criados = _listar_projetos_culturais_db(conn, projeto_id=novo_id)
+        payload = criados[0] if criados else {'id': novo_id, 'status': 'created'}
+        return jsonify(payload), 201
     except Exception as exc:
         conn.rollback()
         return jsonify({'error': f'Erro ao salvar projeto cultural: {exc}'}), 500
@@ -977,61 +1148,28 @@ def handle_projetos_culturais():
         conn.close()
 
 
-@app.route('/api/cultural/projetos/<int:projeto_id>', methods=['PUT', 'DELETE'])
-@admin_required
+@app.route('/api/culturais/<int:projeto_id>', methods=['GET', 'PUT', 'DELETE'])
+@app.route('/api/cultural/projetos/<int:projeto_id>', methods=['GET', 'PUT', 'DELETE'])
+@modulo_required('cultural')
 def update_delete_projeto_cultural(projeto_id):
+    if request.method in ('PUT', 'DELETE') and request.current_user.get('perfil') != 'admin':
+        return jsonify({'error': 'Apenas administradores podem alterar ou excluir projetos culturais'}), 403
+
     conn = get_db_connection()
     try:
+        if request.method == 'GET':
+            itens = _listar_projetos_culturais_db(conn, projeto_id=projeto_id)
+            if not itens:
+                return jsonify({'error': 'Projeto cultural não encontrado'}), 404
+            return jsonify(itens[0])
+
         if request.method == 'PUT':
             data = request.get_json(silent=True) or {}
-            conn.execute('''
-                UPDATE projetos_culturais
-                SET edital = ?,
-                    titulo_projeto = ?,
-                    proponente = ?,
-                    municipio_rs = ?,
-                    data_fim_inscricao = ?,
-                    data_recurso = ?,
-                    prazo_conclusao_projeto = ?,
-                    valor_solicitado = ?,
-                    valor_aprovado = ?,
-                    status = ?,
-                    dt_abertura_inscricoes = ?,
-                    dt_impugnacao = ?,
-                    dt_envio_proposta = ?,
-                    dt_selecao = ?,
-                    dt_recurso = ?,
-                    dt_classificacao = ?,
-                    dt_habilitacao = ?,
-                    dt_execucao = ?,
-                    dt_prestacao_contas = ?,
-                    observacoes = ?
-                WHERE id = ?
-            ''', (
-                (data.get('edital') or '').strip(),
-                (data.get('titulo_projeto') or '').strip(),
-                (data.get('proponente') or '').strip(),
-                (data.get('municipio_rs') or '').strip(),
-                data.get('data_fim_inscricao') or '',
-                data.get('data_recurso') or '',
-                data.get('prazo_conclusao_projeto') or '',
-                _to_float(data.get('valor_solicitado'), 0),
-                _to_float(data.get('valor_aprovado'), 0),
-                data.get('status') or 'Elaboração',
-                data.get('dt_abertura_inscricoes') or '',
-                data.get('dt_impugnacao') or '',
-                data.get('dt_envio_proposta') or '',
-                data.get('dt_selecao') or '',
-                data.get('dt_recurso') or '',
-                data.get('dt_classificacao') or '',
-                data.get('dt_habilitacao') or '',
-                data.get('dt_execucao') or '',
-                data.get('dt_prestacao_contas') or '',
-                data.get('observacoes') or '',
-                projeto_id
-            ))
-            conn.commit()
-            return jsonify({'status': 'updated'})
+            err = _atualizar_projeto_cultural_db(conn, projeto_id, data)
+            if err:
+                return err
+            itens = _listar_projetos_culturais_db(conn, projeto_id=projeto_id)
+            return jsonify(itens[0] if itens else {'status': 'updated'})
 
         if request.method == 'DELETE':
             conn.execute('DELETE FROM projetos_culturais WHERE id = ?', (projeto_id,))
@@ -1039,31 +1177,50 @@ def update_delete_projeto_cultural(projeto_id):
             return jsonify({'status': 'deleted'})
     except Exception as exc:
         conn.rollback()
-        return jsonify({'error': f'Erro ao atualizar/excluir projeto cultural: {exc}'}), 500
+        return jsonify({'error': f'Erro ao processar projeto cultural: {exc}'}), 500
     finally:
         conn.close()
 
 
-# --- Documentação de Habilitação e Certidões com Alerta de Vencimento ---
+@app.route('/api/culturais/<int:projeto_id>/cronograma', methods=['PUT'])
+@admin_required
+def atualizar_cronograma_cultural(projeto_id):
+    conn = get_db_connection()
+    try:
+        data = request.get_json(silent=True) or {}
+        cronograma = data.get('cronograma') if isinstance(data.get('cronograma'), dict) else data
+        err = _atualizar_projeto_cultural_db(conn, projeto_id, {'cronograma': cronograma})
+        if err:
+            return err
+        itens = _listar_projetos_culturais_db(conn, projeto_id=projeto_id)
+        return jsonify(itens[0] if itens else {'status': 'updated'})
+    except Exception as exc:
+        conn.rollback()
+        return jsonify({'error': f'Erro ao salvar cronograma: {exc}'}), 500
+    finally:
+        conn.close()
 
+
+@app.route('/api/culturais/<int:projeto_id>/certidoes', methods=['POST'])
 @app.route('/api/cultural/projetos/<int:projeto_id>/certidoes', methods=['POST'])
 @admin_required
 def add_certidao_cultural(projeto_id):
-    nome_documento = (request.form.get('nome_documento') or '').strip()
-    orgao_emissor = (request.form.get('orgao_emissor') or '').strip()
-    data_emissao = request.form.get('data_emissao') or ''
-    data_vencimento = request.form.get('data_vencimento') or ''
-    observacoes = request.form.get('observacoes') or ''
+    form = request.form if request.form else (request.get_json(silent=True) or {})
+    nome_documento = (form.get('nome') or form.get('nome_documento') or '').strip()
+    orgao_emissor = (form.get('orgao_emissor') or '').strip()
+    data_emissao = form.get('data_emissao') or ''
+    data_vencimento = form.get('data_vencimento') or ''
+    observacoes = form.get('observacoes') or ''
 
-    if not nome_documento or not data_vencimento:
-        return jsonify({'error': 'Informe o nome da certidão/documento e a data de vencimento'}), 400
+    if not nome_documento:
+        return jsonify({'error': 'Informe o nome da certidão/documento'}), 400
 
     arquivo = request.files.get('arquivo')
     arquivo_nome, arquivo_path = _salvar_arquivo_local(arquivo, subpasta=f'projeto_{projeto_id}/certidoes')
 
     conn = get_db_connection()
     try:
-        conn.execute('''
+        cur = conn.execute('''
             INSERT INTO cultural_certidoes (
                 projeto_id, nome_documento, orgao_emissor, data_emissao,
                 data_vencimento, arquivo_nome, arquivo_path, observacoes
@@ -1073,32 +1230,56 @@ def add_certidao_cultural(projeto_id):
             data_vencimento, arquivo_nome, arquivo_path, observacoes
         ))
         conn.commit()
-        return jsonify({'status': 'created'}), 201
+        cert_id = _extrair_id_inserido(cur, conn, 'cultural_certidoes')
+        item = {
+            'id': cert_id,
+            'projeto_id': projeto_id,
+            'nome': nome_documento,
+            'nome_documento': nome_documento,
+            'orgao_emissor': orgao_emissor,
+            'data_emissao': data_emissao,
+            'data_vencimento': data_vencimento,
+            'arquivo_nome': arquivo_nome,
+            'arquivo_path': arquivo_path,
+            'arquivo_url': _url_upload(arquivo_path),
+            'observacoes': observacoes,
+        }
+        item.update(_calcular_alerta_vencimento(data_vencimento))
+        return jsonify(item), 201
+    except Exception as exc:
+        conn.rollback()
+        return jsonify({'error': f'Erro ao salvar certidão: {exc}'}), 500
     finally:
         conn.close()
 
 
+@app.route('/api/culturais/<int:projeto_id>/certidoes/<int:cert_id>', methods=['DELETE'])
 @app.route('/api/cultural/certidoes/<int:cert_id>', methods=['DELETE'])
 @admin_required
-def delete_certidao_cultural(cert_id):
+def delete_certidao_cultural(cert_id, projeto_id=None):
     conn = get_db_connection()
     try:
-        conn.execute('DELETE FROM cultural_certidoes WHERE id = ?', (cert_id,))
+        if projeto_id is not None:
+            conn.execute('DELETE FROM cultural_certidoes WHERE id = ? AND projeto_id = ?', (cert_id, projeto_id))
+        else:
+            conn.execute('DELETE FROM cultural_certidoes WHERE id = ?', (cert_id,))
         conn.commit()
         return jsonify({'status': 'deleted'})
+    except Exception as exc:
+        conn.rollback()
+        return jsonify({'error': f'Erro ao excluir certidão: {exc}'}), 500
     finally:
         conn.close()
 
 
-# --- Planilha de Custos ---
-
+@app.route('/api/culturais/<int:projeto_id>/custos', methods=['POST'])
 @app.route('/api/cultural/projetos/<int:projeto_id>/custos', methods=['POST'])
 @admin_required
 def add_custo_cultural(projeto_id):
     data = request.get_json(silent=True) or {}
-    rubrica = (data.get('rubrica') or '').strip()
+    rubrica = (data.get('item') or data.get('rubrica') or '').strip()
     if not rubrica:
-        return jsonify({'error': 'Informe a rubrica / item de custo'}), 400
+        return jsonify({'error': 'Informe o item / rubrica de custo'}), 400
 
     qtd = _to_float(data.get('quantidade'), 1)
     v_unit = _to_float(data.get('valor_unitario'), 0)
@@ -1107,7 +1288,7 @@ def add_custo_cultural(projeto_id):
 
     conn = get_db_connection()
     try:
-        conn.execute('''
+        cur = conn.execute('''
             INSERT INTO cultural_custos (
                 projeto_id, rubrica, categoria, unidade, quantidade,
                 valor_unitario, valor_total, valor_executado, observacoes
@@ -1124,48 +1305,71 @@ def add_custo_cultural(projeto_id):
             data.get('observacoes') or ''
         ))
         conn.commit()
-        return jsonify({'status': 'created'}), 201
+        custo_id = _extrair_id_inserido(cur, conn, 'cultural_custos')
+        return jsonify({
+            'id': custo_id,
+            'projeto_id': projeto_id,
+            'item': rubrica,
+            'rubrica': rubrica,
+            'categoria': data.get('categoria') or 'Produção',
+            'unidade': data.get('unidade') or 'Unidade',
+            'quantidade': qtd,
+            'valor_unitario': v_unit,
+            'valor_total': v_total,
+            'valor_executado': v_exec,
+            'observacoes': data.get('observacoes') or ''
+        }), 201
+    except Exception as exc:
+        conn.rollback()
+        return jsonify({'error': f'Erro ao salvar item de custo: {exc}'}), 500
     finally:
         conn.close()
 
 
+@app.route('/api/culturais/<int:projeto_id>/custos/<int:custo_id>', methods=['DELETE'])
 @app.route('/api/cultural/custos/<int:custo_id>', methods=['DELETE'])
 @admin_required
-def delete_custo_cultural(custo_id):
+def delete_custo_cultural(custo_id, projeto_id=None):
     conn = get_db_connection()
     try:
-        conn.execute('DELETE FROM cultural_custos WHERE id = ?', (custo_id,))
+        if projeto_id is not None:
+            conn.execute('DELETE FROM cultural_custos WHERE id = ? AND projeto_id = ?', (custo_id, projeto_id))
+        else:
+            conn.execute('DELETE FROM cultural_custos WHERE id = ?', (custo_id,))
         conn.commit()
         return jsonify({'status': 'deleted'})
+    except Exception as exc:
+        conn.rollback()
+        return jsonify({'error': f'Erro ao excluir item de custo: {exc}'}), 500
     finally:
         conn.close()
 
 
-# --- Upload de Documentos (Localhost) e Prestação de Contas ---
-
+@app.route('/api/culturais/<int:projeto_id>/documentos', methods=['POST'])
 @app.route('/api/cultural/projetos/<int:projeto_id>/documentos', methods=['POST'])
 @admin_required
 def add_documento_cultural(projeto_id):
-    etapa = (request.form.get('etapa') or 'habilitacao').strip()
-    tipo_documento = (request.form.get('tipo_documento') or '').strip()
-    titulo = (request.form.get('titulo') or '').strip()
-    link_url = (request.form.get('link_url') or '').strip()
-    valor_comprovante = _to_float(request.form.get('valor_comprovante'), 0)
-    data_documento = request.form.get('data_documento') or ''
+    form = request.form if request.form else (request.get_json(silent=True) or {})
+    etapa = (form.get('etapa') or 'prestacao_contas').strip()
+    tipo_documento = (form.get('categoria') or form.get('tipo_documento') or 'Nota Fiscal').strip()
+    titulo = (form.get('descricao') or form.get('titulo') or '').strip()
+    link_url = (form.get('url_externa') or form.get('link_url') or '').strip()
+    valor_comprovante = _to_float(form.get('valor_comprovante'), 0)
+    data_documento = form.get('data_documento') or ''
     criado_em = datetime.now().strftime('%Y-%m-%d %H:%M')
 
-    if not tipo_documento or not titulo:
-        return jsonify({'error': 'Informe o tipo e o título do documento/comprovante'}), 400
+    if not titulo:
+        return jsonify({'error': 'Informe a descrição / título do comprovante'}), 400
 
     arquivo = request.files.get('arquivo')
     arquivo_nome, arquivo_path = _salvar_arquivo_local(arquivo, subpasta=f'projeto_{projeto_id}/{etapa}')
 
     if not arquivo_path and not link_url:
-        return jsonify({'error': 'Anexe um arquivo local ou informe um link válido'}), 400
+        return jsonify({'error': 'Anexe um arquivo ou informe um link válido'}), 400
 
     conn = get_db_connection()
     try:
-        conn.execute('''
+        cur = conn.execute('''
             INSERT INTO cultural_documentos (
                 projeto_id, etapa, tipo_documento, titulo, arquivo_nome,
                 arquivo_path, link_url, valor_comprovante, data_documento, criado_em
@@ -1175,19 +1379,46 @@ def add_documento_cultural(projeto_id):
             arquivo_path, link_url, valor_comprovante, data_documento, criado_em
         ))
         conn.commit()
-        return jsonify({'status': 'created'}), 201
+        doc_id = _extrair_id_inserido(cur, conn, 'cultural_documentos')
+        return jsonify({
+            'id': doc_id,
+            'projeto_id': projeto_id,
+            'etapa': etapa,
+            'categoria': tipo_documento,
+            'tipo_documento': tipo_documento,
+            'descricao': titulo,
+            'titulo': titulo,
+            'arquivo_nome': arquivo_nome,
+            'arquivo_path': arquivo_path,
+            'arquivo_url': _url_upload(arquivo_path),
+            'url_externa': link_url,
+            'link_url': link_url,
+            'valor_comprovante': valor_comprovante,
+            'data_documento': data_documento,
+            'criado_em': criado_em
+        }), 201
+    except Exception as exc:
+        conn.rollback()
+        return jsonify({'error': f'Erro ao salvar documento: {exc}'}), 500
     finally:
         conn.close()
 
 
+@app.route('/api/culturais/<int:projeto_id>/documentos/<int:doc_id>', methods=['DELETE'])
 @app.route('/api/cultural/documentos/<int:doc_id>', methods=['DELETE'])
 @admin_required
-def delete_documento_cultural(doc_id):
+def delete_documento_cultural(doc_id, projeto_id=None):
     conn = get_db_connection()
     try:
-        conn.execute('DELETE FROM cultural_documentos WHERE id = ?', (doc_id,))
+        if projeto_id is not None:
+            conn.execute('DELETE FROM cultural_documentos WHERE id = ? AND projeto_id = ?', (doc_id, projeto_id))
+        else:
+            conn.execute('DELETE FROM cultural_documentos WHERE id = ?', (doc_id,))
         conn.commit()
         return jsonify({'status': 'deleted'})
+    except Exception as exc:
+        conn.rollback()
+        return jsonify({'error': f'Erro ao excluir documento: {exc}'}), 500
     finally:
         conn.close()
 

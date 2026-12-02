@@ -114,7 +114,6 @@
                     </div>
 
                     <div class="flex flex-wrap items-center gap-3">
-                        <!-- Abas Principais dos Módulos -->
                         <div class="flex bg-slate-950 p-1 rounded-xl border border-slate-800 gap-1">
                             <button v-if="podeAcessarLicitacoes" @click="selecionarModuloPrincipal('licitacoes')"
                                 :class="moduloPrincipal === 'licitacoes' && abaAtiva !== 'usuarios' ? 'bg-emerald-600 text-white font-semibold shadow' : 'text-slate-400 hover:text-white'"
@@ -147,7 +146,6 @@
                     </div>
                 </div>
 
-                <!-- Sub-navegação interna do módulo ativo -->
                 <div v-if="abaAtiva !== 'usuarios'" class="flex flex-wrap items-center justify-between gap-3 pt-1 border-t border-slate-800/70">
                     <nav v-if="moduloPrincipal === 'licitacoes' && podeAcessarLicitacoes" class="flex flex-wrap bg-slate-950 p-1 rounded-lg border border-slate-800">
                         <button @click="abaAtiva = 'licitacoes'"
@@ -485,7 +483,6 @@
                         </button>
                     </div>
 
-                    <!-- Filtros rápidos Produções Culturais -->
                     <div class="bg-slate-900 border border-slate-800 rounded-xl p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
                         <div>
                             <label class="block text-slate-400 mb-1">Buscar Projeto / Edital / Proponente</label>
@@ -516,7 +513,6 @@
                         </div>
                     </div>
 
-                    <!-- Lista de Projetos Culturais -->
                     <div class="grid grid-cols-1 gap-4">
                         <div v-if="projetosCulturaisFiltrados.length === 0" class="bg-slate-900 border border-slate-800 rounded-xl p-8 text-center text-slate-500">
                             Nenhum projeto cultural encontrado. Clique em <strong>Novo Projeto Cultural</strong> para cadastrar.
@@ -568,7 +564,6 @@
                                 </div>
                             </div>
 
-                            <!-- Datas principais do projeto -->
                             <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-slate-950 border border-slate-800/90 rounded-lg p-3 text-xs">
                                 <div>
                                     <span class="text-slate-500 block">Fim das Inscrições</span>
@@ -944,7 +939,6 @@
                         </button>
                     </div>
 
-                    <!-- Dados Gerais & Status -->
                     <div class="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3 text-xs">
                         <div class="flex justify-between items-center">
                             <h4 class="font-bold text-white text-sm">Dados do Projeto, Datas e Status</h4>
@@ -991,7 +985,6 @@
                         </div>
                     </div>
 
-                    <!-- Cronograma Completo do Edital -->
                     <div class="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3 text-xs">
                         <div class="flex justify-between items-center">
                             <h4 class="font-bold text-white text-sm"><i class="fa-regular fa-calendar-days text-amber-400"></i> Cronograma Completo do Edital</h4>
@@ -1008,7 +1001,6 @@
                         </div>
                     </div>
 
-                    <!-- Habilitação & Certidões com Alerta + Upload -->
                     <div class="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3 text-xs">
                         <h4 class="font-bold text-white text-sm"><i class="fa-solid fa-shield-halved text-emerald-400"></i> Habilitação, Certidões e Documentos</h4>
                         <div v-if="isAdmin" class="grid grid-cols-1 sm:grid-cols-4 gap-2 items-end">
@@ -1039,7 +1031,6 @@
                         </div>
                     </div>
 
-                    <!-- Planilha de Custos -->
                     <div class="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3 text-xs">
                         <div class="flex justify-between items-center">
                             <h4 class="font-bold text-white text-sm"><i class="fa-solid fa-table text-sky-400"></i> Planilha de Custos</h4>
@@ -1079,7 +1070,6 @@
                         </div>
                     </div>
 
-                    <!-- Prestação de Contas (Ativada a partir de Contemplado) -->
                     <div class="rounded-xl p-4 space-y-3 text-xs border"
                         :class="isContempladoOuPosterior(projetoDetalhe.status) ? 'bg-emerald-950/20 border-emerald-500/40' : 'bg-slate-950/60 border-slate-800 opacity-75'">
                         <div class="flex justify-between items-center">
@@ -1424,7 +1414,7 @@
                         throw new Error(data.error || 'Troca de senha obrigatória');
                     }
                     if (!resp.ok) {
-                        throw new Error(data.error || 'Erro na requisição');
+                        throw new Error(data.error || `Erro na requisição (HTTP ${resp.status})`);
                     }
                     return data;
                 },
@@ -1636,7 +1626,6 @@
                         await this.apiFetch('/api/culturais', {
                             method: 'POST',
                             body: JSON.stringify({
-                                id: Date.now(),
                                 ...this.novoProjetoCultural,
                                 status: 'Em Elaboração',
                                 cronograma: {}
@@ -1906,10 +1895,7 @@
                     try {
                         await this.apiFetch('/api/clientes', {
                             method: 'POST',
-                            body: JSON.stringify({
-                                id: Date.now(),
-                                ...this.novoCliente
-                            })
+                            body: JSON.stringify({ ...this.novoCliente })
                         });
                         this.novoCliente = { razao_social: '', cnpj: '', cnae_principal: '', contato: '', validade_cnd_federal: '', validade_cnd_estadual: '', validade_cnd_fgts: '', validade_cnd_trabalhista: '' };
                         this.modalCliente = false;
@@ -1928,15 +1914,14 @@
                     }
                 },
                 async salvarLicitacao() {
-                    if (!this.novaLicitacao.orgao || !this.novaLicitacao.numero_edital) {
-                        alert('Preencha Órgão e Número do Edital.');
+                    if (!this.novaLicitacao.orgao || !this.novaLicitacao.numero_edital || !this.novaLicitacao.objeto) {
+                        alert('Preencha Órgão, Número do Edital e Objeto.');
                         return;
                     }
                     try {
                         await this.apiFetch('/api/licitacoes', {
                             method: 'POST',
                             body: JSON.stringify({
-                                id: Date.now(),
                                 ...this.novaLicitacao,
                                 link_edital: (this.novaLicitacao.link_edital || '').trim(),
                                 valor_referencia: parseFloat(this.novaLicitacao.valor_referencia) || 0,
