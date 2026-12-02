@@ -1,5 +1,4 @@
 import os
-import re
 import uuid
 import sqlite3
 from datetime import datetime, date
@@ -378,7 +377,43 @@ def init_db():
         conn.close()
 
 
-init_db()
+_DB_INITIALIZED = False
+
+
+def ensure_db_ready():
+    global _DB_INITIALIZED
+    if not _DB_INITIALIZED:
+        init_db()
+        _DB_INITIALIZED = True
+
+
+try:
+    ensure_db_ready()
+except Exception as exc:
+    app.logger.warning(f"Falha inicial em ensure_db_ready(): {exc}")
+
+
+@app.before_request
+def _before_any_request():
+    if request.endpoint == 'static':
+        return
+    try:
+        ensure_db_ready()
+    except Exception as exc:
+        return jsonify({'error': f'Erro ao inicializar banco de dados: {exc}'}), 500
+
+
+def _to_float(valor, padrao=0.0):
+    if valor is None or valor == '':
+        return float(padrao)
+    if isinstance(valor, (int, float)):
+        return float(valor)
+    texto = str(valor).strip().replace('R$', '').replace(' ', '')
+    if ',' in texto and '.' in texto:
+        texto = texto.replace('.', '').replace(',', '.')
+    elif ',' in texto:
+        texto = texto.replace(',', '.')
+    return float(texto)
 
 
 def _usuario_atual():
@@ -476,7 +511,7 @@ def baixar_upload(filename):
 
 @app.route('/api/auth/login', methods=['POST'])
 def login():
-    data = request.json or {}
+    data = request.get_json(silent=True) or {}
     email = (data.get('email') or '').strip().lower()
     senha = data.get('senha') or ''
     if not email or not senha:
@@ -538,7 +573,7 @@ def me():
 @app.route('/api/auth/trocar-senha', methods=['POST'])
 @login_required
 def trocar_senha():
-    data = request.json or {}
+    data = request.get_json(silent=True) or {}
     nova_senha = data.get('nova_senha') or ''
     if len(nova_senha) < 6:
         return jsonify({'error': 'A nova senha deve ter pelo menos 6 caracteres'}), 400
@@ -588,7 +623,7 @@ def handle_usuarios():
             ])
 
         if request.method == 'POST':
-            data = request.json or {}
+            data = request.get_json(silent=True) or {}
             nome = (data.get('nome') or '').strip()
             email = (data.get('email') or '').strip().lower()
             senha_provisoria = data.get('senha_provisoria') or ''
@@ -623,7 +658,7 @@ def handle_usuarios():
 @app.route('/api/usuarios/<int:user_id>', methods=['PATCH'])
 @admin_required
 def atualizar_usuario(user_id):
-    data = request.json or {}
+    data = request.get_json(silent=True) or {}
     conn = get_db_connection()
     try:
         row = conn.execute('SELECT id FROM usuarios WHERE id = ?', (user_id,)).fetchone()
@@ -668,7 +703,7 @@ def atualizar_usuario(user_id):
 
 
 # ==============================================================================
-# MÓDULO 1: LICITAÇÕES E CLIENTES (EXISTENTE)
+# MÓDULO 1: LICITAÇÕES E CLIENTES
 # ==============================================================================
 
 @app.route('/api/clientes', methods=['GET', 'POST'])
@@ -680,25 +715,36 @@ def handle_clientes():
     conn = get_db_connection()
     try:
         if request.method == 'GET':
-            rows = conn.execute('SELECT * FROM clientes ORDER BY razao_social').fetchall()
+            rows = conn.execute('SELECT * FROM clientes ORDER BY razao_social ASC, id DESC').fetchall()
             return jsonify([dict(row) for row in rows])
 
-        if request.method == 'POST':
-            data = request.json or {}
-            conn.execute('''
-                INSERT INTO clientes (
-                    razao_social, cnpj, cnae_principal, contato,
-                    validade_cnd_federal, validade_cnd_estadual,
-                    validade_cnd_fgts, validade_cnd_trabalhista
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ''', (
-                data.get('razao_social'), data.get('cnpj'), data.get('cnae_principal'),
-                data.get('contato'), data.get('validade_cnd_federal'),
-                data.get('validade_cnd_estadual'), data.get('validade_cnd_fgts'),
-                data.get('validade_cnd_trabalhista')
-            ))
-            conn.commit()
-            return jsonify({'status': 'success'}), 201
+        data = request.get_json(silent=True) or {}
+        razao_social = (data.get('razao_social') or '').strip()
+        cnpj = (data.get('cnpj') or '').strip()
+        if not razao_social or not cnpj:
+            return jsonify({'error': 'Razão social e CNPJ são obrigatórios'}), 400
+
+        cur = conn.execute('''
+            INSERT INTO clientes (
+                razao_social, cnpj, cnae_principal, contato,
+                validade_cnd_federal, validade_cnd_estadual,
+                validade_cnd_fgts, validade_cnd_trabalhista
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (
+            razao_social,
+            cnpj,
+            (data.get('cnae_principal') or '').strip(),
+            (data.get('contato') or '').strip(),
+            data.get('validade_cnd_federal') or '',
+            data.get('validade_cnd_estadual') or '',
+            data.get('validade_cnd_fgts') or '',
+            data.get('validade_cnd_trabalhista') or ''
+        ))
+        conn.commit()
+        return jsonify({'status': 'success', 'id': getattr(cur, 'lastrowid', None)}), 201
+    except Exception as exc:
+        conn.rollback()
+        return jsonify({'error': f'Erro ao processar cliente: {exc}'}), 500
     finally:
         conn.close()
 
@@ -711,6 +757,9 @@ def delete_cliente(id):
         conn.execute('DELETE FROM clientes WHERE id = ?', (id,))
         conn.commit()
         return jsonify({'status': 'deleted'})
+    except Exception as exc:
+        conn.rollback()
+        return jsonify({'error': f'Erro ao excluir cliente: {exc}'}), 500
     finally:
         conn.close()
 
@@ -728,37 +777,58 @@ def handle_licitacoes():
                 SELECT l.*, c.razao_social as cliente_nome
                 FROM licitacoes l
                 LEFT JOIN clientes c ON l.cliente_id = c.id
-                ORDER BY l.data_disputa ASC
+                ORDER BY CASE WHEN l.data_disputa IS NULL OR l.data_disputa = '' THEN 1 ELSE 0 END,
+                         l.data_disputa ASC, l.id DESC
             '''
             rows = conn.execute(query).fetchall()
             return jsonify([dict(row) for row in rows])
 
-        if request.method == 'POST':
-            data = request.json or {}
-            cliente_id = data.get('cliente_id')
-            cliente_id = int(cliente_id) if cliente_id not in (None, '', 'null') else None
+        data = request.get_json(silent=True) or {}
+        orgao = (data.get('orgao') or '').strip()
+        numero_edital = (data.get('numero_edital') or '').strip()
+        objeto = (data.get('objeto') or '').strip()
+        if not orgao or not numero_edital or not objeto:
+            return jsonify({'error': 'Órgão, número do edital e objeto são obrigatórios'}), 400
 
-            conn.execute('''
-                INSERT INTO licitacoes (
-                    cliente_id, orgao, numero_edital, objeto, portal,
-                    link_edital, data_esclarecimento, data_disputa,
-                    valor_referencia, valor_estimado, valor_arrematado,
-                    status, observacoes
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ''', (
-                cliente_id, data.get('orgao'), data.get('numero_edital'),
-                data.get('objeto'), data.get('portal'),
-                (data.get('link_edital') or '').strip(),
-                data.get('data_esclarecimento') or '',
-                data.get('data_disputa') or '',
-                float(data.get('valor_referencia') or 0),
-                float(data.get('valor_estimado') or 0),
-                float(data.get('valor_arrematado') or 0),
-                data.get('status', 'Analisando Edital'),
-                data.get('observacoes', '')
-            ))
-            conn.commit()
-            return jsonify({'status': 'success'}), 201
+        raw_cliente_id = data.get('cliente_id')
+        cliente_id = None
+        if raw_cliente_id not in (None, '', 'null'):
+            try:
+                cliente_id = int(raw_cliente_id)
+            except (ValueError, TypeError):
+                return jsonify({'error': 'Cliente selecionado inválido'}), 400
+
+            cliente_existe = conn.execute('SELECT id FROM clientes WHERE id = ?', (cliente_id,)).fetchone()
+            if not cliente_existe:
+                cliente_id = None
+
+        cur = conn.execute('''
+            INSERT INTO licitacoes (
+                cliente_id, orgao, numero_edital, objeto, portal,
+                link_edital, data_esclarecimento, data_disputa,
+                valor_referencia, valor_estimado, valor_arrematado,
+                status, observacoes
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (
+            cliente_id,
+            orgao,
+            numero_edital,
+            objeto,
+            (data.get('portal') or '').strip(),
+            (data.get('link_edital') or '').strip(),
+            data.get('data_esclarecimento') or '',
+            data.get('data_disputa') or '',
+            _to_float(data.get('valor_referencia'), 0),
+            _to_float(data.get('valor_estimado'), 0),
+            _to_float(data.get('valor_arrematado'), 0),
+            data.get('status') or 'Analisando Edital',
+            data.get('observacoes') or ''
+        ))
+        conn.commit()
+        return jsonify({'status': 'success', 'id': getattr(cur, 'lastrowid', None)}), 201
+    except Exception as exc:
+        conn.rollback()
+        return jsonify({'error': f'Erro ao salvar licitação: {exc}'}), 500
     finally:
         conn.close()
 
@@ -769,7 +839,7 @@ def update_delete_licitacao(id):
     conn = get_db_connection()
     try:
         if request.method == 'PUT':
-            data = request.json or {}
+            data = request.get_json(silent=True) or {}
             conn.execute('''
                 UPDATE licitacoes
                 SET link_edital = ?,
@@ -785,11 +855,11 @@ def update_delete_licitacao(id):
                 (data.get('link_edital') or '').strip(),
                 data.get('data_esclarecimento') or '',
                 data.get('data_disputa') or '',
-                float(data.get('valor_referencia') or 0),
-                float(data.get('valor_estimado') or 0),
-                float(data.get('valor_arrematado') or 0),
-                data.get('status', 'Analisando Edital'),
-                data.get('observacoes', ''),
+                _to_float(data.get('valor_referencia'), 0),
+                _to_float(data.get('valor_estimado'), 0),
+                _to_float(data.get('valor_arrematado'), 0),
+                data.get('status') or 'Analisando Edital',
+                data.get('observacoes') or '',
                 id
             ))
             conn.commit()
@@ -799,6 +869,9 @@ def update_delete_licitacao(id):
             conn.execute('DELETE FROM licitacoes WHERE id = ?', (id,))
             conn.commit()
             return jsonify({'status': 'deleted'})
+    except Exception as exc:
+        conn.rollback()
+        return jsonify({'error': f'Erro ao atualizar/excluir licitação: {exc}'}), 500
     finally:
         conn.close()
 
@@ -863,41 +936,43 @@ def handle_projetos_culturais():
 
             return jsonify(projetos)
 
-        if request.method == 'POST':
-            data = request.json or {}
-            conn.execute('''
-                INSERT INTO projetos_culturais (
-                    edital, titulo_projeto, proponente, municipio_rs,
-                    data_fim_inscricao, data_recurso, prazo_conclusao_projeto,
-                    valor_solicitado, valor_aprovado, status,
-                    dt_abertura_inscricoes, dt_impugnacao, dt_envio_proposta,
-                    dt_selecao, dt_recurso, dt_classificacao,
-                    dt_habilitacao, dt_execucao, dt_prestacao_contas, observacoes
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ''', (
-                (data.get('edital') or '').strip(),
-                (data.get('titulo_projeto') or '').strip(),
-                (data.get('proponente') or '').strip(),
-                (data.get('municipio_rs') or '').strip(),
-                data.get('data_fim_inscricao') or '',
-                data.get('data_recurso') or '',
-                data.get('prazo_conclusao_projeto') or '',
-                float(data.get('valor_solicitado') or 0),
-                float(data.get('valor_aprovado') or 0),
-                data.get('status') or 'Elaboração',
-                data.get('dt_abertura_inscricoes') or '',
-                data.get('dt_impugnacao') or '',
-                data.get('dt_envio_proposta') or '',
-                data.get('dt_selecao') or '',
-                data.get('dt_recurso') or data.get('data_recurso') or '',
-                data.get('dt_classificacao') or '',
-                data.get('dt_habilitacao') or '',
-                data.get('dt_execucao') or '',
-                data.get('dt_prestacao_contas') or '',
-                data.get('observacoes') or ''
-            ))
-            conn.commit()
-            return jsonify({'status': 'created'}), 201
+        data = request.get_json(silent=True) or {}
+        conn.execute('''
+            INSERT INTO projetos_culturais (
+                edital, titulo_projeto, proponente, municipio_rs,
+                data_fim_inscricao, data_recurso, prazo_conclusao_projeto,
+                valor_solicitado, valor_aprovado, status,
+                dt_abertura_inscricoes, dt_impugnacao, dt_envio_proposta,
+                dt_selecao, dt_recurso, dt_classificacao,
+                dt_habilitacao, dt_execucao, dt_prestacao_contas, observacoes
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (
+            (data.get('edital') or '').strip(),
+            (data.get('titulo_projeto') or '').strip(),
+            (data.get('proponente') or '').strip(),
+            (data.get('municipio_rs') or '').strip(),
+            data.get('data_fim_inscricao') or '',
+            data.get('data_recurso') or '',
+            data.get('prazo_conclusao_projeto') or '',
+            _to_float(data.get('valor_solicitado'), 0),
+            _to_float(data.get('valor_aprovado'), 0),
+            data.get('status') or 'Elaboração',
+            data.get('dt_abertura_inscricoes') or '',
+            data.get('dt_impugnacao') or '',
+            data.get('dt_envio_proposta') or '',
+            data.get('dt_selecao') or '',
+            data.get('dt_recurso') or data.get('data_recurso') or '',
+            data.get('dt_classificacao') or '',
+            data.get('dt_habilitacao') or '',
+            data.get('dt_execucao') or '',
+            data.get('dt_prestacao_contas') or '',
+            data.get('observacoes') or ''
+        ))
+        conn.commit()
+        return jsonify({'status': 'created'}), 201
+    except Exception as exc:
+        conn.rollback()
+        return jsonify({'error': f'Erro ao salvar projeto cultural: {exc}'}), 500
     finally:
         conn.close()
 
@@ -908,7 +983,7 @@ def update_delete_projeto_cultural(projeto_id):
     conn = get_db_connection()
     try:
         if request.method == 'PUT':
-            data = request.json or {}
+            data = request.get_json(silent=True) or {}
             conn.execute('''
                 UPDATE projetos_culturais
                 SET edital = ?,
@@ -940,8 +1015,8 @@ def update_delete_projeto_cultural(projeto_id):
                 data.get('data_fim_inscricao') or '',
                 data.get('data_recurso') or '',
                 data.get('prazo_conclusao_projeto') or '',
-                float(data.get('valor_solicitado') or 0),
-                float(data.get('valor_aprovado') or 0),
+                _to_float(data.get('valor_solicitado'), 0),
+                _to_float(data.get('valor_aprovado'), 0),
                 data.get('status') or 'Elaboração',
                 data.get('dt_abertura_inscricoes') or '',
                 data.get('dt_impugnacao') or '',
@@ -962,6 +1037,9 @@ def update_delete_projeto_cultural(projeto_id):
             conn.execute('DELETE FROM projetos_culturais WHERE id = ?', (projeto_id,))
             conn.commit()
             return jsonify({'status': 'deleted'})
+    except Exception as exc:
+        conn.rollback()
+        return jsonify({'error': f'Erro ao atualizar/excluir projeto cultural: {exc}'}), 500
     finally:
         conn.close()
 
@@ -1017,15 +1095,15 @@ def delete_certidao_cultural(cert_id):
 @app.route('/api/cultural/projetos/<int:projeto_id>/custos', methods=['POST'])
 @admin_required
 def add_custo_cultural(projeto_id):
-    data = request.json or {}
+    data = request.get_json(silent=True) or {}
     rubrica = (data.get('rubrica') or '').strip()
     if not rubrica:
         return jsonify({'error': 'Informe a rubrica / item de custo'}), 400
 
-    qtd = float(data.get('quantidade') or 1)
-    v_unit = float(data.get('valor_unitario') or 0)
-    v_total = float(data.get('valor_total') or (qtd * v_unit))
-    v_exec = float(data.get('valor_executado') or 0)
+    qtd = _to_float(data.get('quantidade'), 1)
+    v_unit = _to_float(data.get('valor_unitario'), 0)
+    v_total = _to_float(data.get('valor_total'), qtd * v_unit)
+    v_exec = _to_float(data.get('valor_executado'), 0)
 
     conn = get_db_connection()
     try:
@@ -1072,7 +1150,7 @@ def add_documento_cultural(projeto_id):
     tipo_documento = (request.form.get('tipo_documento') or '').strip()
     titulo = (request.form.get('titulo') or '').strip()
     link_url = (request.form.get('link_url') or '').strip()
-    valor_comprovante = float(request.form.get('valor_comprovante') or 0)
+    valor_comprovante = _to_float(request.form.get('valor_comprovante'), 0)
     data_documento = request.form.get('data_documento') or ''
     criado_em = datetime.now().strftime('%Y-%m-%d %H:%M')
 
