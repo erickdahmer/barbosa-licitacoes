@@ -403,8 +403,7 @@ def _garantir_db_pronto():
 @app.errorhandler(500)
 def _handle_500(exc):
     if request.path.startswith('/api/'):
-        return jsonify({'error': f'Erro interno no servidor: {exc}'}), 500
-    return render_template('index.html'), 200
+        return {"error": "Erro interno no servidor"}, 500
 
 
 def _criar_token_sessao(user_row):

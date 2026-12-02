@@ -46,7 +46,7 @@
                 <button type="submit" :disabled="enviandoAuth"
                     class="w-full bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-semibold py-2.5 rounded-xl transition flex items-center justify-center gap-2 shadow-lg shadow-emerald-950/60">
                     <i class="fa-solid fa-right-to-bracket"></i>
-                    {{ enviandoAuth ? 'Entrando...' : 'Entrar no Sistema' }}
+                    <span v-text="enviandoAuth ? 'Entrando...' : 'Entrar no Sistema'"></span>
                 </button>
             </form>
         </div>
