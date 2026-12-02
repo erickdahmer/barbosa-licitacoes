@@ -88,7 +88,7 @@
 
                 <button type="submit" :disabled="enviandoSenha"
                     class="w-full bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-semibold py-2.5 rounded-xl transition">
-                    {{ enviandoSenha ? 'Salvando...' : 'Salvar Senha e Acessar' }}
+                    <span v-text="enviandoSenha ? 'Salvando...' : 'Salvar Senha e Acessar'"></span>
                 </button>
             </form>
 
