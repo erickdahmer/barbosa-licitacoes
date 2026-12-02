@@ -3,7 +3,6 @@ import os
 import sqlite3
 from datetime import date, datetime
 from functools import wraps
-from urllib.parse import urlparse
 from werkzeug.security import check_password_hash, generate_password_hash
 from flask import Flask, jsonify, make_response, render_template, request, send_from_directory
 
@@ -40,21 +39,15 @@ def _adaptar_sql(query):
 
 
 class CursorWrapper:
-    def __init__(self, cursor, pg=False):
+    def __init__(self, cursor, pg=False, inserted_id=None):
         self._cursor = cursor
         self._pg = pg
+        self._inserted_id = inserted_id
 
     @property
     def lastrowid(self):
         if self._pg:
-            try:
-                res = self._cursor.fetchone()
-                if isinstance(res, dict):
-                    return res.get('id')
-                if isinstance(res, (list, tuple)) and res:
-                    return res[0]
-            except Exception:
-                return None
+            return self._inserted_id
         return getattr(self._cursor, 'lastrowid', None)
 
     def fetchone(self):
@@ -72,11 +65,22 @@ class DBConnectionWrapper:
     def execute(self, query, params=()):
         sql = _adaptar_sql(query)
         sql_upper = sql.strip().upper()
-        if self._pg and sql_upper.startswith('INSERT INTO') and 'RETURNING' not in sql_upper:
+        inserted_id = None
+        is_insert = self._pg and sql_upper.startswith('INSERT INTO')
+        if is_insert and 'RETURNING' not in sql_upper:
             sql = f"{sql.rstrip().rstrip(';')} RETURNING id"
         cur = self._conn.cursor(cursor_factory=RealDictCursor) if self._pg else self._conn.cursor()
         cur.execute(sql, params)
-        return CursorWrapper(cur, pg=self._pg)
+        if is_insert:
+            try:
+                row = cur.fetchone()
+                if isinstance(row, dict):
+                    inserted_id = row.get('id')
+                elif isinstance(row, (list, tuple)) and row:
+                    inserted_id = row[0]
+            except Exception:
+                inserted_id = None
+        return CursorWrapper(cur, pg=self._pg, inserted_id=inserted_id)
 
     def commit(self):
         self._conn.commit()
@@ -115,7 +119,7 @@ def _to_float(val, default=0.0):
         return default
     if isinstance(val, (int, float)):
         return float(val)
-    s = str(val).strip().replace('R\$', '').replace(' ', '')
+    s = str(val).strip().replace('R$', '').replace(' ', '')
     if ',' in s and '.' in s:
         s = s.replace('.', '').replace(',', '.')
     elif ',' in s:
@@ -235,7 +239,6 @@ def init_db():
     conn = get_db_connection()
     try:
         bool_true = 'TRUE' if is_postgres() else '1'
-        bool_false = 'FALSE' if is_postgres() else '0'
 
         conn.execute('''
             CREATE TABLE IF NOT EXISTS usuarios (
@@ -388,6 +391,22 @@ except Exception as exc:
     app.logger.warning(f"init_db aviso inicial: {exc}")
 
 
+@app.before_request
+def _garantir_db_pronto():
+    if request.path.startswith('/api/'):
+        try:
+            init_db()
+        except Exception as exc:
+            return jsonify({'error': f'Falha de conexão com o banco de dados: {exc}'}), 500
+
+
+@app.errorhandler(500)
+def _handle_500(exc):
+    if request.path.startswith('/api/'):
+        return jsonify({'error': f'Erro interno no servidor: {exc}'}), 500
+    return render_template('index.html'), 200
+
+
 def _criar_token_sessao(user_row):
     from itsdangerous import URLSafeTimedSerializer
     s = URLSafeTimedSerializer(app.config['SECRET_KEY'])
@@ -470,6 +489,10 @@ def modulo_required(modulo):
 
 @app.route('/')
 def index():
+    try:
+        init_db()
+    except Exception:
+        pass
     return render_template('index.html')
 
 
@@ -478,10 +501,6 @@ def index():
 def baixar_upload(subpath):
     return send_from_directory(app.config['UPLOAD_FOLDER'], subpath, as_attachment=False)
 
-
-# ==============================================================================
-# AUTENTICAÇÃO E GESTÃO DE USUÁRIOS
-# ==============================================================================
 
 @app.route('/api/auth/login', methods=['POST'])
 def login():
@@ -685,10 +704,6 @@ def atualizar_usuario(user_id):
         conn.close()
 
 
-# ==============================================================================
-# MÓDULO 1: LICITAÇÕES E CLIENTES
-# ==============================================================================
-
 @app.route('/api/clientes', methods=['GET', 'POST'])
 @modulo_required('licitacoes')
 def handle_clientes():
@@ -860,10 +875,6 @@ def update_delete_licitacao(id):
     finally:
         conn.close()
 
-
-# ==============================================================================
-# MÓDULO 2: PRODUÇÕES CULTURAIS (COMPATÍVEL COM /api/culturais E /api/cultural)
-# ==============================================================================
 
 def _calcular_alerta_vencimento(data_venc_str):
     if not data_venc_str:
