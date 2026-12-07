@@ -1,6 +1,7 @@
 import json
 import os
 import sqlite3
+import threading
 from datetime import date, datetime
 from functools import wraps
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -23,7 +24,19 @@ app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
 app.config['MAX_CONTENT_LENGTH'] = 25 * 1024 * 1024  # 25 MB
 
 AUTH_COOKIE_NAME = 'barbosa_auth_token'
-DATABASE_URL = os.environ.get('DATABASE_URL', '').strip()
+
+
+def _normalizar_database_url(url):
+    url = (url or '').strip()
+    if url.startswith('postgres://'):
+        return 'postgresql://' + url[len('postgres://'):]
+    return url
+
+
+DATABASE_URL = _normalizar_database_url(os.environ.get('DATABASE_URL', ''))
+
+_db_init_lock = threading.Lock()
+_db_inicializado = False
 
 
 def is_postgres():
@@ -70,7 +83,15 @@ class DBConnectionWrapper:
         if is_insert and 'RETURNING' not in sql_upper:
             sql = f"{sql.rstrip().rstrip(';')} RETURNING id"
         cur = self._conn.cursor(cursor_factory=RealDictCursor) if self._pg else self._conn.cursor()
-        cur.execute(sql, params)
+        try:
+            cur.execute(sql, params)
+        except Exception:
+            if self._pg and is_insert:
+                # Fallback caso a tabela não possua coluna `id`
+                sql_sem_ret = sql.rsplit(' RETURNING id', 1)[0]
+                cur.execute(sql_sem_ret, params)
+            else:
+                raise
         if is_insert:
             try:
                 row = cur.fetchone()
@@ -94,7 +115,9 @@ class DBConnectionWrapper:
 
 def get_db_connection():
     if is_postgres():
-        pg_conn = psycopg2.connect(DATABASE_URL, sslmode=os.environ.get('PGSSLMODE', 'prefer'))
+        default_ssl = 'require' if 'render.com' in DATABASE_URL else 'prefer'
+        sslmode = os.environ.get('PGSSLMODE', default_ssl)
+        pg_conn = psycopg2.connect(DATABASE_URL, sslmode=sslmode)
         return DBConnectionWrapper(pg_conn, pg=True)
     db_path = os.path.join(BASE_DIR, 'barbosa_licitacoes.db')
     conn = sqlite3.connect(db_path)
@@ -170,12 +193,14 @@ def _garantir_coluna_tabela(conn, tabela, coluna, definicao_sql):
 
 
 def _sincronizar_schema_legado(conn):
+    float_col = 'DOUBLE PRECISION DEFAULT 0' if is_postgres() else 'REAL DEFAULT 0'
+
     colunas_licitacoes = [
         ('link_edital', "TEXT DEFAULT ''"),
         ('data_esclarecimento', "TEXT DEFAULT ''"),
-        ('valor_referencia', 'REAL DEFAULT 0'),
-        ('valor_estimado', 'REAL DEFAULT 0'),
-        ('valor_arrematado', 'REAL DEFAULT 0'),
+        ('valor_referencia', float_col),
+        ('valor_estimado', float_col),
+        ('valor_arrematado', float_col),
         ('observacoes', "TEXT DEFAULT ''"),
     ]
     for col, typedef in colunas_licitacoes:
@@ -199,8 +224,8 @@ def _sincronizar_schema_legado(conn):
         ('data_fim_inscricao', "TEXT DEFAULT ''"),
         ('data_recurso', "TEXT DEFAULT ''"),
         ('prazo_conclusao_projeto', "TEXT DEFAULT ''"),
-        ('valor_solicitado', 'REAL DEFAULT 0'),
-        ('valor_aprovado', 'REAL DEFAULT 0'),
+        ('valor_solicitado', float_col),
+        ('valor_aprovado', float_col),
         ('status', "TEXT DEFAULT 'Em Elaboração'"),
         ('dt_abertura_inscricoes', "TEXT DEFAULT ''"),
         ('dt_impugnacao', "TEXT DEFAULT ''"),
@@ -223,14 +248,14 @@ def _sincronizar_schema_legado(conn):
 
     _garantir_coluna_tabela(conn, 'cultural_custos', 'categoria', "TEXT DEFAULT 'Produção'")
     _garantir_coluna_tabela(conn, 'cultural_custos', 'unidade', "TEXT DEFAULT 'Unidade'")
-    _garantir_coluna_tabela(conn, 'cultural_custos', 'valor_executado', 'REAL DEFAULT 0')
+    _garantir_coluna_tabela(conn, 'cultural_custos', 'valor_executado', float_col)
     _garantir_coluna_tabela(conn, 'cultural_custos', 'observacoes', "TEXT DEFAULT ''")
 
     _garantir_coluna_tabela(conn, 'cultural_documentos', 'etapa', "TEXT DEFAULT 'prestacao_contas'")
     _garantir_coluna_tabela(conn, 'cultural_documentos', 'arquivo_nome', "TEXT DEFAULT ''")
     _garantir_coluna_tabela(conn, 'cultural_documentos', 'arquivo_path', "TEXT DEFAULT ''")
     _garantir_coluna_tabela(conn, 'cultural_documentos', 'link_url', "TEXT DEFAULT ''")
-    _garantir_coluna_tabela(conn, 'cultural_documentos', 'valor_comprovante', 'REAL DEFAULT 0')
+    _garantir_coluna_tabela(conn, 'cultural_documentos', 'valor_comprovante', float_col)
     _garantir_coluna_tabela(conn, 'cultural_documentos', 'data_documento', "TEXT DEFAULT ''")
     _garantir_coluna_tabela(conn, 'cultural_documentos', 'criado_em', "TEXT DEFAULT ''")
 
@@ -238,25 +263,28 @@ def _sincronizar_schema_legado(conn):
 def init_db():
     conn = get_db_connection()
     try:
-        bool_true = 'TRUE' if is_postgres() else '1'
+        pg = is_postgres()
+        pk_type = 'SERIAL PRIMARY KEY' if pg else 'INTEGER PRIMARY KEY AUTOINCREMENT'
+        float_type = 'DOUBLE PRECISION' if pg else 'REAL'
+        bool_true = 'TRUE' if pg else '1'
 
-        conn.execute('''
+        conn.execute(f'''
             CREATE TABLE IF NOT EXISTS usuarios (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {pk_type},
                 nome TEXT NOT NULL,
                 email TEXT UNIQUE NOT NULL,
                 senha_hash TEXT NOT NULL,
                 perfil TEXT NOT NULL DEFAULT 'viewer',
-                precisa_trocar_senha BOOLEAN NOT NULL DEFAULT TRUE,
-                ativo BOOLEAN NOT NULL DEFAULT TRUE,
-                acesso_licitacoes BOOLEAN NOT NULL DEFAULT TRUE,
-                acesso_cultural BOOLEAN NOT NULL DEFAULT TRUE
+                precisa_trocar_senha BOOLEAN NOT NULL DEFAULT {bool_true},
+                ativo BOOLEAN NOT NULL DEFAULT {bool_true},
+                acesso_licitacoes BOOLEAN NOT NULL DEFAULT {bool_true},
+                acesso_cultural BOOLEAN NOT NULL DEFAULT {bool_true}
             )
         ''')
 
-        conn.execute('''
+        conn.execute(f'''
             CREATE TABLE IF NOT EXISTS clientes (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {pk_type},
                 razao_social TEXT NOT NULL,
                 cnpj TEXT NOT NULL,
                 cnae_principal TEXT DEFAULT '',
@@ -268,9 +296,9 @@ def init_db():
             )
         ''')
 
-        conn.execute('''
+        conn.execute(f'''
             CREATE TABLE IF NOT EXISTS licitacoes (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {pk_type},
                 cliente_id INTEGER,
                 orgao TEXT NOT NULL,
                 numero_edital TEXT NOT NULL,
@@ -279,17 +307,17 @@ def init_db():
                 link_edital TEXT DEFAULT '',
                 data_esclarecimento TEXT DEFAULT '',
                 data_disputa TEXT DEFAULT '',
-                valor_referencia REAL DEFAULT 0,
-                valor_estimado REAL DEFAULT 0,
-                valor_arrematado REAL DEFAULT 0,
+                valor_referencia {float_type} DEFAULT 0,
+                valor_estimado {float_type} DEFAULT 0,
+                valor_arrematado {float_type} DEFAULT 0,
                 status TEXT DEFAULT 'Analisando Edital',
                 observacoes TEXT DEFAULT ''
             )
         ''')
 
-        conn.execute('''
+        conn.execute(f'''
             CREATE TABLE IF NOT EXISTS projetos_culturais (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {pk_type},
                 edital TEXT NOT NULL,
                 titulo_projeto TEXT NOT NULL,
                 proponente TEXT DEFAULT '',
@@ -298,8 +326,8 @@ def init_db():
                 data_fim_inscricao TEXT DEFAULT '',
                 data_recurso TEXT DEFAULT '',
                 prazo_conclusao_projeto TEXT DEFAULT '',
-                valor_solicitado REAL DEFAULT 0,
-                valor_aprovado REAL DEFAULT 0,
+                valor_solicitado {float_type} DEFAULT 0,
+                valor_aprovado {float_type} DEFAULT 0,
                 status TEXT DEFAULT 'Em Elaboração',
                 dt_abertura_inscricoes TEXT DEFAULT '',
                 dt_impugnacao TEXT DEFAULT '',
@@ -310,14 +338,14 @@ def init_db():
                 dt_habilitacao TEXT DEFAULT '',
                 dt_execucao TEXT DEFAULT '',
                 dt_prestacao_contas TEXT DEFAULT '',
-                cronograma_json TEXT DEFAULT '{}',
+                cronograma_json TEXT DEFAULT '{{}}',
                 observacoes TEXT DEFAULT ''
             )
         ''')
 
-        conn.execute('''
+        conn.execute(f'''
             CREATE TABLE IF NOT EXISTS cultural_certidoes (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {pk_type},
                 projeto_id INTEGER NOT NULL,
                 nome_documento TEXT NOT NULL,
                 orgao_emissor TEXT DEFAULT '',
@@ -329,24 +357,24 @@ def init_db():
             )
         ''')
 
-        conn.execute('''
+        conn.execute(f'''
             CREATE TABLE IF NOT EXISTS cultural_custos (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {pk_type},
                 projeto_id INTEGER NOT NULL,
                 rubrica TEXT NOT NULL,
                 categoria TEXT DEFAULT 'Produção',
                 unidade TEXT DEFAULT 'Unidade',
-                quantidade REAL DEFAULT 1,
-                valor_unitario REAL DEFAULT 0,
-                valor_total REAL DEFAULT 0,
-                valor_executado REAL DEFAULT 0,
+                quantidade {float_type} DEFAULT 1,
+                valor_unitario {float_type} DEFAULT 0,
+                valor_total {float_type} DEFAULT 0,
+                valor_executado {float_type} DEFAULT 0,
                 observacoes TEXT DEFAULT ''
             )
         ''')
 
-        conn.execute('''
+        conn.execute(f'''
             CREATE TABLE IF NOT EXISTS cultural_documentos (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {pk_type},
                 projeto_id INTEGER NOT NULL,
                 etapa TEXT DEFAULT 'prestacao_contas',
                 tipo_documento TEXT DEFAULT 'Nota Fiscal',
@@ -354,7 +382,7 @@ def init_db():
                 arquivo_nome TEXT DEFAULT '',
                 arquivo_path TEXT DEFAULT '',
                 link_url TEXT DEFAULT '',
-                valor_comprovante REAL DEFAULT 0,
+                valor_comprovante {float_type} DEFAULT 0,
                 data_documento TEXT DEFAULT '',
                 criado_em TEXT DEFAULT ''
             )
@@ -381,12 +409,26 @@ def init_db():
             ''', (admin_email,))
 
         conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
 
+def garantir_init_db(forcar=False):
+    global _db_inicializado
+    if _db_inicializado and not forcar:
+        return
+    with _db_init_lock:
+        if _db_inicializado and not forcar:
+            return
+        init_db()
+        _db_inicializado = True
+
+
 try:
-    init_db()
+    garantir_init_db()
 except Exception as exc:
     app.logger.warning(f"init_db aviso inicial: {exc}")
 
@@ -395,15 +437,15 @@ except Exception as exc:
 def _garantir_db_pronto():
     if request.path.startswith('/api/'):
         try:
-            init_db()
+            garantir_init_db()
         except Exception as exc:
             return jsonify({'error': f'Falha de conexão com o banco de dados: {exc}'}), 500
 
 
 @app.errorhandler(500)
 def _handle_500(exc):
-    if request.path.startswith('/api/'):
-        return {"error": "Erro interno no servidor"}, 500
+    app.logger.exception(f"Erro interno não tratado: {exc}")
+    return jsonify({'error': 'Erro interno no servidor'}), 500
 
 
 def _criar_token_sessao(user_row):
@@ -489,7 +531,7 @@ def modulo_required(modulo):
 @app.route('/')
 def index():
     try:
-        init_db()
+        garantir_init_db()
     except Exception:
         pass
     return render_template('index.html')
