@@ -117,7 +117,7 @@ def get_db_connection():
     if is_postgres():
         default_ssl = 'require' if 'render.com' in DATABASE_URL else 'prefer'
         sslmode = os.environ.get('PGSSLMODE', default_ssl)
-        pg_conn = psycopg2.connect(DATABASE_URL, sslmode=sslmode)
+        pg_conn = psycopg2.connect(DATABASE_URL, sslmode=sslmode, connect_timeout=10)
         return DBConnectionWrapper(pg_conn, pg=True)
     db_path = os.path.join(BASE_DIR, 'barbosa_licitacoes.db')
     conn = sqlite3.connect(db_path)
@@ -526,6 +526,36 @@ def modulo_required(modulo):
             return fn(*args, **kwargs)
         return wrapper
     return decorator
+
+
+@app.route('/api/health', methods=['GET'])
+def health_check():
+    try:
+        garantir_init_db()
+        conn = get_db_connection()
+        try:
+            row = conn.execute('SELECT COUNT(*) AS total FROM projetos_culturais').fetchone()
+            total_culturais = row['total'] if isinstance(row, dict) else (row[0] if row else 0)
+            row_lic = conn.execute('SELECT COUNT(*) AS total FROM licitacoes').fetchone()
+            total_licitacoes = row_lic['total'] if isinstance(row_lic, dict) else (row_lic[0] if row_lic else 0)
+        finally:
+            conn.close()
+        return jsonify({
+            'status': 'ok',
+            'engine': 'postgresql' if is_postgres() else 'sqlite',
+            'database_url_configured': bool(DATABASE_URL),
+            'counts': {
+                'projetos_culturais': total_culturais,
+                'licitacoes': total_licitacoes,
+            }
+        })
+    except Exception as exc:
+        return jsonify({
+            'status': 'error',
+            'engine': 'postgresql' if is_postgres() else 'sqlite',
+            'database_url_configured': bool(DATABASE_URL),
+            'error': str(exc)
+        }), 500
 
 
 @app.route('/')
@@ -1477,4 +1507,5 @@ def delete_documento_cultural(doc_id, projeto_id=None):
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))
-    app.run(host='0.0.0.0', port=port, debug=True)
+    is_debug = os.environ.get('FLASK_DEBUG', '').strip().lower() in ('1', 'true', 'yes')
+    app.run(host='0.0.0.0', port=port, debug=is_debug)
