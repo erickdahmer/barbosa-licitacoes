@@ -86,6 +86,7 @@ class DBConnectionWrapper:
         try:
             cur.execute(sql, params)
         except Exception:
+            self._conn.rollback()
             if self._pg and is_insert:
                 # Fallback caso a tabela não possua coluna `id`
                 sql_sem_ret = sql.rsplit(' RETURNING id', 1)[0]
