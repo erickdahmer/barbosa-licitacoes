@@ -409,6 +409,26 @@ def init_db():
                 WHERE LOWER(email) = ?
             ''', (admin_email,))
 
+        if is_postgres():
+            for tbl in (
+                'usuarios',
+                'clientes',
+                'licitacoes',
+                'projetos_culturais',
+                'cultural_certidoes',
+                'cultural_custos',
+                'cultural_documentos',
+            ):
+                seq_name = f"{tbl}_id_seq"
+                conn.execute(f"CREATE SEQUENCE IF NOT EXISTS {seq_name}")
+                conn.execute(
+                    f"ALTER TABLE {tbl} ALTER COLUMN id SET DEFAULT nextval('{seq_name}')"
+                )
+                conn.execute(f"ALTER SEQUENCE {seq_name} OWNED BY {tbl}.id")
+                conn.execute(
+                    f"SELECT setval('{seq_name}', COALESCE((SELECT MAX(id) FROM {tbl}), 1), true)"
+                )
+
         conn.commit()
     except Exception:
         conn.rollback()
