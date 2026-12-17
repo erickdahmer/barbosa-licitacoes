@@ -1,4 +1,4 @@
-{% raw %}<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
     <meta charset="UTF-8">
@@ -390,7 +390,7 @@
             <section v-if="abaAtiva === 'clientes' && podeAcessarLicitacoes" class="space-y-4">
                 <div class="flex justify-between items-center">
                     <h2 class="text-lg font-bold text-white">Empresas Assessoradas & Validade de Certidões (CNDs)</h2>
-                    <button v-if="isAdmin" @click="modalCliente = true" class="bg-emerald-600 hover:bg-emerald-500 text-white font-semibold px-4 py-2 rounded-lg text-sm flex items-center gap-2 transition">
+                    <button v-if="isAdmin" @click="abrirNovoCliente" class="bg-emerald-600 hover:bg-emerald-500 text-white font-semibold px-4 py-2 rounded-lg text-sm flex items-center gap-2 transition">
                         <i class="fa-solid fa-plus"></i> Novo Cliente
                     </button>
                 </div>
@@ -400,18 +400,23 @@
                         Nenhum cliente cadastrado. Cadastre as empresas que a Barbosa Licitações assessora.
                     </div>
                     <div v-for="cli in clientes" :key="cli.id" class="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
-                        <div class="flex justify-between items-start">
+                        <div class="flex justify-between items-start gap-2">
                             <div>
                                 <h3 class="font-bold text-white text-base">{{ cli.razao_social }}</h3>
                                 <p class="text-xs text-slate-400 font-mono">CNPJ: {{ cli.cnpj }} | CNAE: {{ cli.cnae_principal || 'N/I' }}</p>
                                 <p class="text-xs text-slate-400 mt-0.5"><i class="fa-brands fa-whatsapp text-emerald-400"></i> {{ cli.contato || 'Sem contato' }}</p>
                             </div>
-                            <button v-if="isAdmin" @click="excluirCliente(cli.id)" class="text-slate-500 hover:text-rose-500 text-sm">
-                                <i class="fa-solid fa-trash"></i>
-                            </button>
+                            <div v-if="isAdmin" class="flex items-center gap-2">
+                                <button @click="abrirEdicaoCliente(cli)" title="Editar Cliente" class="text-slate-400 hover:text-emerald-400 text-sm p-1 rounded hover:bg-slate-800 transition">
+                                    <i class="fa-solid fa-pen-to-square"></i>
+                                </button>
+                                <button @click="excluirCliente(cli.id)" title="Excluir Cliente" class="text-slate-500 hover:text-rose-500 text-sm p-1 rounded hover:bg-slate-800 transition">
+                                    <i class="fa-solid fa-trash"></i>
+                                </button>
+                            </div>
                         </div>
 
-                        <div class="grid grid-cols-2 gap-2 pt-2 border-t border-slate-800 text-xs">
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 border-t border-slate-800 text-xs">
                             <div class="p-2 rounded bg-slate-950 flex justify-between items-center">
                                 <span class="text-slate-400">CND Federal:</span>
                                 <span :class="statusValidade(cli.validade_cnd_federal).classe" class="font-semibold">
@@ -425,13 +430,19 @@
                                 </span>
                             </div>
                             <div class="p-2 rounded bg-slate-950 flex justify-between items-center">
+                                <span class="text-slate-400">CND Municipal:</span>
+                                <span :class="statusValidade(cli.validade_cnd_municipal).classe" class="font-semibold">
+                                    {{ statusValidade(cli.validade_cnd_municipal).texto }}
+                                </span>
+                            </div>
+                            <div class="p-2 rounded bg-slate-950 flex justify-between items-center">
                                 <span class="text-slate-400">FGTS (CRF):</span>
                                 <span :class="statusValidade(cli.validade_cnd_fgts).classe" class="font-semibold">
                                     {{ statusValidade(cli.validade_cnd_fgts).texto }}
                                 </span>
                             </div>
-                            <div class="p-2 rounded bg-slate-950 flex justify-between items-center">
-                                <span class="text-slate-400">Trabalhista:</span>
+                            <div class="p-2 rounded bg-slate-950 flex justify-between items-center sm:col-span-2">
+                                <span class="text-slate-400">CND Trabalhista:</span>
                                 <span :class="statusValidade(cli.validade_cnd_trabalhista).classe" class="font-semibold">
                                     {{ statusValidade(cli.validade_cnd_trabalhista).texto }}
                                 </span>
@@ -707,7 +718,7 @@
         <!-- ==================== MODAIS LICITAÇÕES ==================== -->
         <div v-if="modalCliente && isAdmin" class="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
             <div class="bg-slate-900 border border-slate-700 rounded-xl max-w-lg w-full p-6 space-y-4">
-                <h3 class="text-lg font-bold text-white">Cadastrar Empresa Cliente</h3>
+                <h3 class="text-lg font-bold text-white">{{ clienteEditandoId ? 'Editar Empresa Cliente' : 'Cadastrar Empresa Cliente' }}</h3>
                 <div class="space-y-3 text-sm">
                     <input v-model="novoCliente.razao_social" placeholder="Razão Social / Nome Fantasia *" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2">
                     <div class="grid grid-cols-2 gap-3">
@@ -728,10 +739,14 @@
                                 <input type="date" v-model="novoCliente.validade_cnd_estadual" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 mt-1" @click="$event.target.showPicker && $event.target.showPicker()">
                             </div>
                             <div>
+                                <label class="text-slate-400 flex items-center gap-1"><i class="fa-regular fa-calendar text-emerald-400"></i> CND Municipal</label>
+                                <input type="date" v-model="novoCliente.validade_cnd_municipal" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 mt-1" @click="$event.target.showPicker && $event.target.showPicker()">
+                            </div>
+                            <div>
                                 <label class="text-slate-400 flex items-center gap-1"><i class="fa-regular fa-calendar text-emerald-400"></i> FGTS (CRF)</label>
                                 <input type="date" v-model="novoCliente.validade_cnd_fgts" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 mt-1" @click="$event.target.showPicker && $event.target.showPicker()">
                             </div>
-                            <div>
+                            <div class="col-span-2">
                                 <label class="text-slate-400 flex items-center gap-1"><i class="fa-regular fa-calendar text-emerald-400"></i> CND Trabalhista</label>
                                 <input type="date" v-model="novoCliente.validade_cnd_trabalhista" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 mt-1" @click="$event.target.showPicker && $event.target.showPicker()">
                             </div>
@@ -739,8 +754,10 @@
                     </div>
                 </div>
                 <div class="flex justify-end gap-3 pt-2">
-                    <button @click="modalCliente = false" class="px-4 py-2 text-sm text-slate-400 hover:text-white">Cancelar</button>
-                    <button @click="salvarCliente" class="bg-emerald-600 hover:bg-emerald-500 text-white font-semibold px-4 py-2 rounded-lg text-sm">Salvar Cliente</button>
+                    <button @click="fecharModalCliente" class="px-4 py-2 text-sm text-slate-400 hover:text-white">Cancelar</button>
+                    <button @click="salvarCliente" class="bg-emerald-600 hover:bg-emerald-500 text-white font-semibold px-4 py-2 rounded-lg text-sm">
+                        {{ clienteEditandoId ? 'Salvar Alterações' : 'Salvar Cliente' }}
+                    </button>
                 </div>
             </div>
         </div>
@@ -1239,12 +1256,13 @@
                     'Perdido / Cancelado'
                 ],
                 modalCliente: false,
+                clienteEditandoId: null,
                 modalLicitacao: false,
                 licitacaoEditando: null,
                 novoCliente: {
                     razao_social: '', cnpj: '', cnae_principal: '', contato: '',
                     validade_cnd_federal: '', validade_cnd_estadual: '',
-                    validade_cnd_fgts: '', validade_cnd_trabalhista: ''
+                    validade_cnd_municipal: '', validade_cnd_fgts: '', validade_cnd_trabalhista: ''
                 },
                 novaLicitacao: this.estadoInicialLicitacao(),
                 calc: {
@@ -1344,7 +1362,13 @@
                 limite.setDate(hoje.getDate() + 10);
 
                 this.clientes.forEach(c => {
-                    [c.validade_cnd_federal, c.validade_cnd_estadual, c.validade_cnd_fgts, c.validade_cnd_trabalhista].forEach(dt => {
+                    [
+                        c.validade_cnd_federal,
+                        c.validade_cnd_estadual,
+                        c.validade_cnd_municipal,
+                        c.validade_cnd_fgts,
+                        c.validade_cnd_trabalhista
+                    ].forEach(dt => {
                         if (dt && new Date(dt + 'T23:59:59') <= limite) count++;
                     });
                 });
@@ -1913,18 +1937,63 @@
                 const found = this.clientes.find(c => c.id === clienteId);
                 return found ? found.razao_social : 'Cliente não vinculado';
             },
+            estadoInicialCliente() {
+                return {
+                    razao_social: '',
+                    cnpj: '',
+                    cnae_principal: '',
+                    contato: '',
+                    validade_cnd_federal: '',
+                    validade_cnd_estadual: '',
+                    validade_cnd_municipal: '',
+                    validade_cnd_fgts: '',
+                    validade_cnd_trabalhista: ''
+                };
+            },
+            abrirNovoCliente() {
+                this.clienteEditandoId = null;
+                this.novoCliente = this.estadoInicialCliente();
+                this.modalCliente = true;
+            },
+            abrirEdicaoCliente(cli) {
+                this.clienteEditandoId = cli.id;
+                this.novoCliente = {
+                    razao_social: cli.razao_social || '',
+                    cnpj: cli.cnpj || '',
+                    cnae_principal: cli.cnae_principal || '',
+                    contato: cli.contato || '',
+                    validade_cnd_federal: cli.validade_cnd_federal || '',
+                    validade_cnd_estadual: cli.validade_cnd_estadual || '',
+                    validade_cnd_municipal: cli.validade_cnd_municipal || '',
+                    validade_cnd_fgts: cli.validade_cnd_fgts || '',
+                    validade_cnd_trabalhista: cli.validade_cnd_trabalhista || ''
+                };
+                this.modalCliente = true;
+            },
+            fecharModalCliente() {
+                this.modalCliente = false;
+                this.clienteEditandoId = null;
+                this.novoCliente = this.estadoInicialCliente();
+            },
             async salvarCliente() {
                 if (!this.novoCliente.razao_social || !this.novoCliente.cnpj) {
                     alert('Preencha Razão Social e CNPJ.');
                     return;
                 }
                 try {
-                    await this.apiFetch('/api/clientes', {
-                        method: 'POST',
-                        body: JSON.stringify({ ...this.novoCliente })
-                    });
-                    this.novoCliente = { razao_social: '', cnpj: '', cnae_principal: '', contato: '', validade_cnd_federal: '', validade_cnd_estadual: '', validade_cnd_fgts: '', validade_cnd_trabalhista: '' };
-                    this.modalCliente = false;
+                    const payload = { ...this.novoCliente };
+                    if (this.clienteEditandoId) {
+                        await this.apiFetch(`/api/clientes/${this.clienteEditandoId}`, {
+                            method: 'PUT',
+                            body: JSON.stringify(payload)
+                        });
+                    } else {
+                        await this.apiFetch('/api/clientes', {
+                            method: 'POST',
+                            body: JSON.stringify(payload)
+                        });
+                    }
+                    this.fecharModalCliente();
                     await this.carregarDadosSistema();
                 } catch (err) {
                     alert(err.message);
@@ -2070,4 +2139,4 @@
     }).mount('#app');
 </script>
 </body>
-</html>{% endraw %}
+</html>

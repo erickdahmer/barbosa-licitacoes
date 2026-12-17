@@ -212,6 +212,7 @@ def _sincronizar_schema_legado(conn):
         ('contato', "TEXT DEFAULT ''"),
         ('validade_cnd_federal', "TEXT DEFAULT ''"),
         ('validade_cnd_estadual', "TEXT DEFAULT ''"),
+        ('validade_cnd_municipal', "TEXT DEFAULT ''"),
         ('validade_cnd_fgts', "TEXT DEFAULT ''"),
         ('validade_cnd_trabalhista', "TEXT DEFAULT ''"),
     ]
@@ -292,6 +293,7 @@ def init_db():
                 contato TEXT DEFAULT '',
                 validade_cnd_federal TEXT DEFAULT '',
                 validade_cnd_estadual TEXT DEFAULT '',
+                validade_cnd_municipal TEXT DEFAULT '',
                 validade_cnd_fgts TEXT DEFAULT '',
                 validade_cnd_trabalhista TEXT DEFAULT ''
             )
@@ -818,8 +820,9 @@ def handle_clientes():
             INSERT INTO clientes (
                 razao_social, cnpj, cnae_principal, contato,
                 validade_cnd_federal, validade_cnd_estadual,
+                validade_cnd_municipal,
                 validade_cnd_fgts, validade_cnd_trabalhista
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (
             razao_social,
             cnpj,
@@ -827,6 +830,7 @@ def handle_clientes():
             (data.get('contato') or '').strip(),
             data.get('validade_cnd_federal') or '',
             data.get('validade_cnd_estadual') or '',
+            data.get('validade_cnd_municipal') or '',
             data.get('validade_cnd_fgts') or '',
             data.get('validade_cnd_trabalhista') or ''
         ))
@@ -836,6 +840,58 @@ def handle_clientes():
     except Exception as exc:
         conn.rollback()
         return jsonify({'error': f'Erro ao processar cliente: {exc}'}), 500
+    finally:
+        conn.close()
+
+
+@app.route('/api/clientes/<int:id>', methods=['PUT'])
+@modulo_required('licitacoes')
+def update_cliente(id):
+    if request.current_user.get('perfil') != 'admin':
+        return jsonify({'error': 'Apenas administradores podem cadastrar/editar clientes'}), 403
+
+    data = request.get_json(silent=True) or {}
+    razao_social = (data.get('razao_social') or '').strip()
+    cnpj = (data.get('cnpj') or '').strip()
+    if not razao_social or not cnpj:
+        return jsonify({'error': 'Razão social e CNPJ são obrigatórios'}), 400
+
+    conn = get_db_connection()
+    try:
+        existente = conn.execute('SELECT * FROM clientes WHERE id = ?', (id,)).fetchone()
+        if not existente:
+            return jsonify({'error': 'Cliente não encontrado'}), 404
+
+        atual = dict(existente)
+        conn.execute('''
+            UPDATE clientes
+            SET razao_social = ?,
+                cnpj = ?,
+                cnae_principal = ?,
+                contato = ?,
+                validade_cnd_federal = ?,
+                validade_cnd_estadual = ?,
+                validade_cnd_municipal = ?,
+                validade_cnd_fgts = ?,
+                validade_cnd_trabalhista = ?
+            WHERE id = ?
+        ''', (
+            razao_social,
+            cnpj,
+            (data.get('cnae_principal') if 'cnae_principal' in data else atual.get('cnae_principal') or '').strip(),
+            (data.get('contato') if 'contato' in data else atual.get('contato') or '').strip(),
+            data.get('validade_cnd_federal') if 'validade_cnd_federal' in data else (atual.get('validade_cnd_federal') or ''),
+            data.get('validade_cnd_estadual') if 'validade_cnd_estadual' in data else (atual.get('validade_cnd_estadual') or ''),
+            data.get('validade_cnd_municipal') if 'validade_cnd_municipal' in data else (atual.get('validade_cnd_municipal') or ''),
+            data.get('validade_cnd_fgts') if 'validade_cnd_fgts' in data else (atual.get('validade_cnd_fgts') or ''),
+            data.get('validade_cnd_trabalhista') if 'validade_cnd_trabalhista' in data else (atual.get('validade_cnd_trabalhista') or ''),
+            id
+        ))
+        conn.commit()
+        return jsonify({'status': 'updated', 'id': id})
+    except Exception as exc:
+        conn.rollback()
+        return jsonify({'error': f'Erro ao atualizar cliente: {exc}'}), 500
     finally:
         conn.close()
 
